@@ -2,96 +2,259 @@
 
 # =============================================================================
 # SIGMA PERFORMANCES - ALL-IN-ONE OPTIMIZATION SUITE
-# -----------------------------------------------------------------------------
-# Order:
-#   1. Windows Defender  -> DISABLE or RESTORE (menu choice)
-#   2. Device Cleanup    (Unknown + Ghost devices)
-#   3. Telemetry Removal
-#   4. PowerCfg Registry
-#   5. CPU Optimization  (AC / DC)
-#
-# Single 'Y' confirmation at start. Reboot prompt at end.
+# Dashboard UI edition
 # =============================================================================
 
-$script:TotalSteps  = 5
+$script:TotalSteps = 5
 $script:CurrentStep = 0
+$script:StepStart = Get-Date
+$script:StepName = ""
+$script:LastDraw = [datetime]::MinValue
+$script:StepResults = [ordered]@{}
+$script:GlobalStart = Get-Date
 
-# -----------------------------------------------------------------------------
-# Progress helpers
-# -----------------------------------------------------------------------------
-function Write-OverallProgress {
-    param([string]$Status, [int]$SubPercent = 0)
-    $overall = [math]::Round((($script:CurrentStep - 1) + ($SubPercent / 100)) / $script:TotalSteps * 100)
+# =============================================================================
+# CONSOLE CAPABILITY DETECTION
+# =============================================================================
+$script:SupportsCursor = $true
+try {
+    if ([Console]::IsOutputRedirected) { $script:SupportsCursor = $false }
+    $null = [Console]::CursorTop
+} catch { $script:SupportsCursor = $false }
+
+# Fall back to ASCII if non-unicode output won't render box glyphs
+$script:UseUnicode = $true
+try {
+    $test = [Console]::OutputEncoding.CodePage
+    if ($test -ne 65001 -and $test -ne 1200) {
+        # Try to set UTF-8; if it fails, fall back
+        try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }
+        catch { $script:UseUnicode = $false }
+    }
+} catch { $script:UseUnicode = $false }
+
+if ($script:UseUnicode) {
+    $script:G = @{
+        Full   = '█'; Empty = '░'; Tick = '✓'; Cross = '✗'
+        Spinner = @('⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏')
+        Divider = '─'
+    }
+} else {
+    $script:G = @{
+        Full   = '#'; Empty = '-'; Tick = '+'; Cross = 'x'
+        Spinner = @('|','/','-','\')
+        Divider = '-'
+    }
+}
+$script:SpinIndex = 0
+
+# =============================================================================
+# DASHBOARD LAYOUT
+# =============================================================================
+$script:DashLines = 9
+$script:DashTop = 0
+$script:LogTop = 0
+$script:LogY = 0
+
+function Initialize-Dashboard {
+    Clear-Host
+    if (-not $script:SupportsCursor) { return }
+    $script:DashTop = [Console]::CursorTop
+    for ($i = 0; $i -lt $script:DashLines; $i++) { Write-Host "" }
+    $script:LogTop = [Console]::CursorTop
+    $script:LogY = $script:LogTop
+}
+
+function Get-Width {
+    $w = 80
+    try { $w = [Console]::WindowWidth } catch {}
+    if ($w -lt 40) { $w = 40 }
+    return $w
+}
+
+function Format-Dur {
+    param([timespan]$t)
+    if ($t.TotalMinutes -ge 1) { '{0}m {1:00}s' -f [int]$t.TotalMinutes, $t.Seconds }
+    else                       { '{0:0.0}s' -f $t.TotalSeconds }
+}
+
+function Get-Eta {
+    param([timespan]$Elapsed, [int]$Percent)
+    if ($Percent -le 0) { return '--' }
+    $total = $Elapsed.TotalSeconds / ($Percent / 100)
+    $left = $total - $Elapsed.TotalSeconds
+    if ($left -lt 1) { return 'now' }
+    return Format-Dur ([timespan]::FromSeconds($left))
+}
+
+function Update-Dashboard {
+    param(
+        [int]$Percent     = 0,
+        [string]$Current  = '',
+        [string]$Phase    = 'Running'
+    )
+    if (-not $script:SupportsCursor) { return }
+
+    $now = Get-Date
+    if (($now - $script:LastDraw).TotalMilliseconds -lt 80) { return }
+    $script:LastDraw = $now
+
+    $elapsed = $now - $script:StepStart
+    $overall = [math]::Round(
+        ((($script:CurrentStep - 1) + ($Percent / 100)) / $script:TotalSteps) * 100
+    )
     if ($overall -gt 100) { $overall = 100 }
     if ($overall -lt 0)   { $overall = 0 }
-    Write-Progress -Id 0 `
-        -Activity "SIGMA PERFORMANCES - All Optimizations" `
-        -Status   "Step $($script:CurrentStep)/$($script:TotalSteps): $Status" `
-        -PercentComplete $overall
+
+    $spin = $script:G.Spinner[$script:SpinIndex++ % $script:G.Spinner.Count]
+    $eta  = Get-Eta -Elapsed $elapsed -Percent $overall
+    $width = Get-Width
+    $barW = [math]::Max(20, [math]::Min(40, $width - 30))
+    $filled = [math]::Round($barW * $overall / 100)
+    $bar = ($script:G.Full * $filled) + ($script:G.Empty * ($barW - $filled))
+
+    $title = "  SIGMA PERFORMANCES"
+    $line1 = ("  {0}  [{1}] {2,3}%" -f $spin, $bar, $overall)
+    $line2 = ("     Step {0}/{1} · {2}" -f $script:CurrentStep, $script:TotalSteps, $script:StepName)
+    $cur = if ($Current.Length -gt ($width - 12)) { $Current.Substring(0, $width - 15) + '...' } else { $Current }
+    $line3 = "     $cur"
+    $line4 = ("     {0} elapsed · ~{1} left" -f (Format-Dur $elapsed), $eta)
+    $blank = ''
+
+    $savedY = 0
+    try { $savedY = [Console]::CursorTop } catch {}
+    [Console]::SetCursorPosition(0, $script:DashTop)
+    Write-Host ($title.PadRight($width)) -ForegroundColor DarkCyan
+    Write-Host ($line1.PadRight($width)) -ForegroundColor Green
+    Write-Host ($line2.PadRight($width)) -ForegroundColor Cyan
+    Write-Host ($line3.PadRight($width)) -ForegroundColor Gray
+    Write-Host ($line4.PadRight($width)) -ForegroundColor DarkGray
+    for ($i = 5; $i -lt $script:DashLines; $i++) { Write-Host ($blank.PadRight($width)) }
+
+    $target = [math]::Max($script:LogY, $script:LogTop)
+    [Console]::SetCursorPosition(0, [math]::Min($target, [Console]::BufferHeight - 1))
+    $script:LogY = [Console]::CursorTop
 }
 
-function Write-SubProgress {
-    param([string]$Activity, [string]$Status, [int]$PercentComplete)
-    if ($PercentComplete -gt 100) { $PercentComplete = 100 }
-    if ($PercentComplete -lt 0)   { $PercentComplete = 0 }
-    Write-Progress -Id 1 -ParentId 0 `
-        -Activity $Activity -Status $Status -PercentComplete $PercentComplete
+function Write-Log {
+    param(
+        [string]$Text = '',
+        [ConsoleColor]$Color = 'Gray'
+    )
+    if (-not $script:SupportsCursor) {
+        Write-Host $Text -ForegroundColor $Color
+        return
+    }
+    # If we've scrolled past the log area, follow the bottom
+    if ($script:LogY -lt $script:LogTop) { $script:LogY = $script:LogTop }
+    [Console]::SetCursorPosition(0, $script:LogY)
+    Write-Host ($Text.PadRight((Get-Width))) -ForegroundColor $Color
+    $script:LogY = [Console]::CursorTop
 }
 
-function Complete-SubProgress {
-    param([string]$Activity)
-    Write-Progress -Id 1 -ParentId 0 -Activity $Activity -Completed
+function Write-Divider {
+    param([string]$Label)
+    $w = Get-Width
+    $left = " $Label "
+    $pad = [math]::Max(0, $w - $left.Length - 4)
+    $half = [math]::Floor($pad / 2)
+    $line = (' ' + ($script:G.Divider * $half)) + $left + ($script:G.Divider * ($pad - $half))
+    Write-Log $line DarkCyan
 }
 
-# -----------------------------------------------------------------------------
-# Kills any lingering progress bars so they can't overwrite console text.
-# Call this before every Clear-Host and before every Read-Host menu prompt.
-# -----------------------------------------------------------------------------
-function Reset-AllProgress {
-    Write-Progress -Id 1 -ParentId 0 -Activity " " -Completed
-    Write-Progress -Id 0 -Activity " " -Completed
+function Write-Tick {
+    param([string]$Label, [timespan]$T)
+    if (-not $script:SupportsCursor) {
+        Write-Host ("  [{0}] {1}  {2}" -f $script:G.Tick, $Label.PadRight(38), (Format-Dur $T)) -ForegroundColor Green
+        return
+    }
+    $frames = @(
+        "[   ]",
+        "[.  ]",
+        "[.. ]",
+        "[...]",
+        ("[{0}]" -f $script:G.Tick)
+    )
+    $w = Get-Width
+    foreach ($f in $frames) {
+        [Console]::SetCursorPosition(0, $script:LogY)
+        $line = ("  {0} {1}  {2}" -f $f, $Label.PadRight(38), (Format-Dur $T))
+        Write-Host ($line.PadRight($w)) -NoNewline -ForegroundColor Green
+        Start-Sleep -Milliseconds 55
+    }
+    Write-Host ""
+    $script:LogY = [Console]::CursorTop
+}
+
+function Read-Confirm {
+    param(
+        [string]$Prompt,
+        [string]$Code = 'YES'
+    )
+    Write-Log ''
+    Write-Log ("  {0}  [type '{1}']" -f $Prompt, $Code) Yellow
+    $ans = Read-Host
+    return ($ans -eq $Code)
 }
 
 # =============================================================================
-# INTRO + SINGLE CONFIRMATION
+# STEP WRAPPER
 # =============================================================================
-Reset-AllProgress
-Clear-Host
-Write-Host ""
-Write-Host "========== SIGMA PERFORMANCES ==========" -ForegroundColor Green
-Write-Host ""
-Write-Host "[WARNING] This will apply ALL of the following, in order:" -ForegroundColor Yellow
-Write-Host "   1. Windows Defender  -> Disable OR Restore (you choose at runtime)" -ForegroundColor Yellow
-Write-Host "   2. Device Cleanup    (Unknown + Ghost devices)" -ForegroundColor Yellow
-Write-Host "   3. Telemetry & Tracking Removal" -ForegroundColor Yellow
-Write-Host "   4. PowerCfg Registry values" -ForegroundColor Yellow
-Write-Host "   5. CPU Optimization  (AC / DC)" -ForegroundColor Yellow
-Write-Host ""
-Write-Host "Make sure you have a System Restore point!" -ForegroundColor Red
-Write-Host ""
+function Invoke-Step {
+    param(
+        [int]$Number,
+        [string]$Name,
+        [scriptblock]$Body
+    )
+    $script:CurrentStep = $Number
+    $script:StepName = $Name
+    $script:StepStart = Get-Date
 
-$confirm = Read-Host "Proceed with ALL optimizations? (Y/N)"
-if ($confirm -ne "Y" -and $confirm -ne "y") {
-    Write-Host "Exiting. No changes made." -ForegroundColor Cyan
-    exit 0
+    Write-Divider ("STEP {0}/{1} · {2}" -f $Number, $script:TotalSteps, $Name)
+    Update-Dashboard -Percent 0 -Current "Starting..." -Phase 'Running'
+
+    $result = & $Body
+
+    $elapsed = (Get-Date) - $script:StepStart
+    Update-Dashboard -Percent 100 -Current "Complete" -Phase 'Done'
+    Write-Tick ("[{0}/{1}] {2}" -f $Number, $script:TotalSteps, $Name) $elapsed
+    $script:StepResults[$Number] = [pscustomobject]@{
+        Number  = $Number
+        Name    = $Name
+        Elapsed = $elapsed
+        Details = $result
+    }
 }
 
-Write-Host ""
-Write-Host "[INFO] Applying ALL optimizations. Please wait..." -ForegroundColor Cyan
-Write-Host ""
-
 # =============================================================================
-# STEP 1 - WINDOWS DEFENDER  (DISABLE  OR  RESTORE)
+# HELPERS - REGISTRY / SERVICES (unchanged behavior)
 # =============================================================================
-$script:CurrentStep = 1
-Write-OverallProgress -Status "Windows Defender" -SubPercent 0
+$script:errorLog = $null
 
-$errorLog = "$env:TEMP\sigma_defender_errors.log"
-if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
+function Set-ErrorLog {
+    param([string]$Name)
+    $script:errorLog = Join-Path $env:TEMP $Name
+    if (Test-Path $script:errorLog) { Remove-Item $script:errorLog -Force }
+}
 
-# -----------------------------------------------------------------------------
-# Helper: silently delete a value if it exists (logs failures)
-# -----------------------------------------------------------------------------
+function Write-ErrLog {
+    param([string]$Text)
+    if ($script:errorLog) { Add-Content -Path $script:errorLog -Value $Text -ErrorAction SilentlyContinue }
+}
+
+function Report-Errors {
+    if (-not $script:errorLog) { return 0 }
+    if (Test-Path $script:errorLog) {
+        $count = (Get-Content $script:errorLog | Measure-Object -Line).Lines
+        if ($count -gt 0) {
+            Write-Log ("  ! {0} errors  ·  log: {1}" -f $count, $script:errorLog) Yellow
+            return $count
+        }
+        Remove-Item $script:errorLog -Force -ErrorAction SilentlyContinue
+    }
+    return 0
+}
+
 function Remove-RegValue {
     param([string]$Path, [string]$Name)
     try {
@@ -101,28 +264,27 @@ function Remove-RegValue {
                 Remove-ItemProperty -Path $Path -Name $Name -Force -ErrorAction Stop
             }
         }
-    }
-    catch {
-        Add-Content -Path $errorLog -Value "$Path\$Name : $($_.Exception.Message)"
-    }
+    } catch { Write-ErrLog "$Path\$Name : $($_.Exception.Message)" }
 }
 
-# -----------------------------------------------------------------------------
-# Helper: silently write a DWORD (logs failures)
-# -----------------------------------------------------------------------------
 function Set-RegDword {
     param([string]$Path, [string]$Name, [int]$Value)
     try {
         if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
         New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-    }
-    catch {
-        Add-Content -Path $errorLog -Value "$Path\$Name : $($_.Exception.Message)"
-    }
+    } catch { Write-ErrLog "$Path\$Name : $($_.Exception.Message)" }
+}
+
+function Set-RegistryValue {
+    param([string]$Path, [string]$Name, $Value, [string]$Type)
+    try {
+        if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+        New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+    } catch { Write-ErrLog $_.Exception.Message }
 }
 
 # =============================================================================
-# FUNCTION 1 - DISABLE WINDOWS DEFENDER
+# DEFENDER FUNCTIONS
 # =============================================================================
 function Disable-DefenderProtection {
     $defenderPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
@@ -131,68 +293,48 @@ function Disable-DefenderProtection {
     $spynetPolicy   = "$defenderPolicy\Spynet"
     $featuresKey    = "HKLM:\SOFTWARE\Microsoft\Windows Defender\Features"
 
-    # --- Root DWORDs = 1 ---
-    Write-SubProgress -Activity "Defender Disable" -Status "Creating Defender root DWORDs..." -PercentComplete 10
-    $rootValues = @(
-        "DisableAntiSpyware",
-        "DisableRealtimeMonitoring",
-        "DisableAntiVirus",
-        "DisableSpecialRunningModes",
-        "DisableRoutinelyTackingAction",
-        "ServiceKeepAlive"
-    )
-    foreach ($v in $rootValues) { Set-RegDword -Path $defenderPolicy -Name $v -Value 1 }
+    Update-Dashboard -Percent 10 -Current "Writing Defender root policy DWORDs..."
+    foreach ($v in @("DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
+                     "DisableSpecialRunningModes","DisableRoutinelyTackingAction","ServiceKeepAlive")) {
+        Set-RegDword -Path $defenderPolicy -Name $v -Value 1
+    }
 
-    # --- Real-Time Protection DWORDs = 1 ---
-    Write-SubProgress -Activity "Defender Disable" -Status "Creating Real-Time Protection DWORDs..." -PercentComplete 25
+    Update-Dashboard -Percent 25 -Current "Writing Real-Time Protection DWORDs..."
     if (-not (Test-Path $rtpPolicy)) { New-Item -Path $rtpPolicy -Force | Out-Null }
-    $rtpValues = @(
-        "DisableBehaviorMonitoring",
-        "DisableOnAccesProtection",
-        "DisableRealtimeMonitoring",
-        "DisableScanOnRealtimeEnable"
-    )
-    foreach ($v in $rtpValues) { Set-RegDword -Path $rtpPolicy -Name $v -Value 1 }
+    foreach ($v in @("DisableBehaviorMonitoring","DisableOnAccesProtection",
+                     "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable")) {
+        Set-RegDword -Path $rtpPolicy -Name $v -Value 1
+    }
 
-    # --- Signature Updates DWORD = 1 ---
-    Write-SubProgress -Activity "Defender Disable" -Status "Creating Signature Updates DWORD..." -PercentComplete 35
+    Update-Dashboard -Percent 35 -Current "Writing Signature Updates..."
     if (-not (Test-Path $sigPolicy)) { New-Item -Path $sigPolicy -Force | Out-Null }
     Set-RegDword -Path $sigPolicy -Name "ForceUpdateFromMU" -Value 1
 
-    # --- Spynet DWORD = 1 ---
-    Write-SubProgress -Activity "Defender Disable" -Status "Creating Spynet DWORD..." -PercentComplete 45
+    Update-Dashboard -Percent 45 -Current "Writing Spynet DWORD..."
     if (-not (Test-Path $spynetPolicy)) { New-Item -Path $spynetPolicy -Force | Out-Null }
     Set-RegDword -Path $spynetPolicy -Name "DisableBlockAtFirstSeen" -Value 1
 
-    # --- Turn off Tamper Protection (best effort; may be blocked if ON) ---
-    Write-SubProgress -Activity "Defender Disable" -Status "Turning off Tamper Protection..." -PercentComplete 60
+    Update-Dashboard -Percent 60 -Current "Attempting to disable Tamper Protection..."
     try {
         if (-not (Test-Path $featuresKey)) { New-Item -Path $featuresKey -Force | Out-Null }
-        New-ItemProperty -Path $featuresKey -Name "TamperProtection" `
-            -Value 4 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        New-ItemProperty -Path $featuresKey -Name "TamperProtection" -Value 4 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
         Set-RegDword -Path $defenderPolicy -Name "DisableTamperProtection" -Value 1
-    }
-    catch {
-        Add-Content -Path $errorLog -Value "TamperProtection(disable) : $($_.Exception.Message)"
-    }
+    } catch { Write-ErrLog "TamperProtection(disable) : $($_.Exception.Message)" }
 
-    # --- Stop & disable Defender services ---
-    Write-SubProgress -Activity "Defender Disable" -Status "Stopping/disabling Defender services..." -PercentComplete 75
-    $services = @("WinDefend", "WdNisSvc", "Sense", "SecurityHealthService", "wscsvc")
+    Update-Dashboard -Percent 75 -Current "Stopping/disabling Defender services..."
+    $services = @("WinDefend","WdNisSvc","Sense","SecurityHealthService","wscsvc")
+    $i = 0
     foreach ($name in $services) {
+        $i++
+        Update-Dashboard -Percent (75 + [int](20 * $i / $services.Count)) -Current "Service: $name"
         try {
-            Stop-Service -Name $name -Force -ErrorAction SilentlyContinue 2>> $errorLog
-            Set-Service  -Name $name -StartupType Disabled -ErrorAction Stop 2>> $errorLog
-        }
-        catch {
-            Add-Content -Path $errorLog -Value "$name : $($_.Exception.Message)"
-        }
+            Stop-Service -Name $name -Force -ErrorAction SilentlyContinue 2>> $script:errorLog
+            Set-Service  -Name $name -StartupType Disabled -ErrorAction Stop 2>> $script:errorLog
+        } catch { Write-ErrLog "$name : $($_.Exception.Message)" }
     }
+    return @{ Mode = 'DISABLED'; Services = $services.Count }
 }
 
-# =============================================================================
-# FUNCTION 2 - RESTORE WINDOWS DEFENDER
-# =============================================================================
 function Restore-DefenderProtection {
     $defenderPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
     $rtpPolicy      = "$defenderPolicy\Real-Time Protection"
@@ -200,461 +342,298 @@ function Restore-DefenderProtection {
     $spynetPolicy   = "$defenderPolicy\Spynet"
     $featuresKey    = "HKLM:\SOFTWARE\Microsoft\Windows Defender\Features"
 
-    # --- Root DWORDs ---
-    Write-SubProgress -Activity "Defender Restore" -Status "Deleting Defender root DWORDs..." -PercentComplete 10
-    $rootValues = @(
-        "DisableAntiSpyware",
-        "DisableRealtimeMonitoring",
-        "DisableAntiVirus",
-        "DisableSpecialRunningModes",
-        "DisableRoutinelyTackingAction",
-        "ServiceKeepAlive",
-        "DisableTamperProtection"
-    )
-    foreach ($v in $rootValues) { Remove-RegValue -Path $defenderPolicy -Name $v }
-
-    # --- Real-Time Protection DWORDs ---
-    Write-SubProgress -Activity "Defender Restore" -Status "Deleting Real-Time Protection DWORDs..." -PercentComplete 40
-    $rtpValues = @(
-        "DisableBehaviorMonitoring",
-        "DisableOnAccesProtection",
-        "DisableRealtimeMonitoring",
-        "DisableScanOnRealtimeEnable"
-    )
-    foreach ($v in $rtpValues) { Remove-RegValue -Path $rtpPolicy -Name $v }
-
-    # --- Signature Updates DWORD ---
-    Write-SubProgress -Activity "Defender Restore" -Status "Deleting Signature Updates DWORD..." -PercentComplete 60
-    foreach ($v in @("ForceUpdateFromMU")) { Remove-RegValue -Path $sigPolicy -Name $v }
-
-    # --- Spynet DWORD ---
-    Write-SubProgress -Activity "Defender Restore" -Status "Deleting Spynet DWORD..." -PercentComplete 75
-    foreach ($v in @("DisableBlockAtFirstSeen")) { Remove-RegValue -Path $spynetPolicy -Name $v }
-
-    # --- TamperProtection DWORD (added by disable) ---
-    Write-SubProgress -Activity "Defender Restore" -Status "Deleting TamperProtection DWORD..." -PercentComplete 90
+    Update-Dashboard -Percent 10 -Current "Deleting Defender root DWORDs..."
+    foreach ($v in @("DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
+                     "DisableSpecialRunningModes","DisableRoutinelyTackingAction",
+                     "ServiceKeepAlive","DisableTamperProtection")) {
+        Remove-RegValue -Path $defenderPolicy -Name $v
+    }
+    Update-Dashboard -Percent 40 -Current "Deleting Real-Time Protection DWORDs..."
+    foreach ($v in @("DisableBehaviorMonitoring","DisableOnAccesProtection",
+                     "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable")) {
+        Remove-RegValue -Path $rtpPolicy -Name $v
+    }
+    Update-Dashboard -Percent 60 -Current "Deleting Signature Updates DWORD..."
+    Remove-RegValue -Path $sigPolicy -Name "ForceUpdateFromMU"
+    Update-Dashboard -Percent 75 -Current "Deleting Spynet DWORD..."
+    Remove-RegValue -Path $spynetPolicy -Name "DisableBlockAtFirstSeen"
+    Update-Dashboard -Percent 90 -Current "Deleting TamperProtection DWORD..."
     Remove-RegValue -Path $featuresKey -Name "TamperProtection"
+    return @{ Mode = 'RESTORED' }
 }
 
-# -----------------------------------------------------------------------------
-# Step 1 – Runtime menu: Disable / Restore / Skip
-# -----------------------------------------------------------------------------
-Reset-AllProgress
-Clear-Host
-Write-Host ""
-Write-Host "========== STEP 1 - WINDOWS DEFENDER ==========" -ForegroundColor Green
-Write-Host ""
-Write-Host "Choose what to do with Windows Defender:" -ForegroundColor Yellow
-Write-Host ""
-Write-Host "   1) DISABLE  - write policy DWORDs = 1 and stop Defender services" -ForegroundColor White
-Write-Host "   2) RESTORE  - delete only the DWORD values added by this script" -ForegroundColor White
-Write-Host "   3) SKIP     - leave Windows Defender untouched" -ForegroundColor White
-Write-Host ""
-Write-Host "   Tip: use RESTORE only after you previously ran DISABLE." -ForegroundColor DarkGray
-Write-Host ""
+# =============================================================================
+# BOOT DASHBOARD
+# =============================================================================
+Initialize-Dashboard
 
-$defChoice = Read-Host "Enter 1, 2 or 3"
+Write-Log ""
+Write-Log "  ================================================================" DarkCyan
+Write-Log "    S I G M A   P E R F O R M A N C E S" Green
+Write-Log "  ================================================================" DarkCyan
+Write-Log ""
+Write-Log "  This will apply, in order:" Yellow
+Write-Log "    1) Windows Defender    disable OR restore (you choose next)" Yellow
+Write-Log "    2) Device Cleanup      unknown + ghost devices" Yellow
+Write-Log "    3) Telemetry Removal   services, tasks, keys, WER" Yellow
+Write-Log "    4) PowerCfg Registry   policy values" Yellow
+Write-Log "    5) CPU Optimization    AC + DC processor settings" Yellow
+Write-Log ""
+Write-Log "  Make sure you have a System Restore point." Red
+Write-Log ""
+
+$go = Read-Confirm -Prompt "Proceed with ALL optimizations?" -Code 'Y'
+if (-not $go) {
+    Write-Log ""
+    Write-Log "  Exiting. No changes made." Cyan
+    Start-Sleep -Milliseconds 800
+    exit 0
+}
+
+Write-Log ""
+Write-Log "  Starting in 2 seconds... press Ctrl+C to abort." DarkGray
+Start-Sleep -Seconds 2
+
+# =============================================================================
+# STEP 1 - WINDOWS DEFENDER (menu)
+# =============================================================================
+$script:CurrentStep = 1
+$script:StepStart = Get-Date
+$script:StepName = 'Windows Defender'
+Write-Divider "STEP 1/5 · WINDOWS DEFENDER"
+Update-Dashboard -Percent 0 -Current "Awaiting choice..."
+
+Write-Log ""
+Write-Log "  Choose what to do with Windows Defender:" Yellow
+Write-Log "    1) DISABLE   write policy DWORDs and stop Defender services" White
+Write-Log "    2) RESTORE   remove the DWORDs written by this script" White
+Write-Log "    3) SKIP      leave Defender untouched" White
+Write-Log "  Tip: use RESTORE only after a previous DISABLE." DarkGray
+Write-Log ""
+$defChoice = Read-Host "  Enter 1, 2 or 3"
+
+Set-ErrorLog 'sigma_defender_errors.log'
+$defResult = $null
 
 switch ($defChoice) {
-
     "1" {
-        Write-Host ""
-        Write-Host "[WARNING] Disabling Defender removes real-time protection." -ForegroundColor Red
-        $verify = Read-Host "Type 'YES' to confirm DISABLE"
-        if ($verify -eq "YES") {
-            Disable-DefenderProtection
-            Write-Host "  [1/5] Windows Defender - DISABLED ............... OK" -ForegroundColor Green
+        if (Read-Confirm -Prompt "Type YES to confirm DISABLE Defender" -Code 'YES') {
+            $defResult = Disable-DefenderProtection
         } else {
-            Write-Host "  Defender disable skipped (no confirmation)." -ForegroundColor Yellow
+            Write-Log "  Defender disable skipped (no confirmation)." Yellow
+            $defResult = @{ Mode = 'SKIPPED' }
         }
     }
-
     "2" {
-        Write-Host ""
-        Write-Host "[INFO] Removing Defender DWORD values..." -ForegroundColor Cyan
-        Restore-DefenderProtection
-        Write-Host "  [1/5] Windows Defender - RESTORED ............... OK" -ForegroundColor Green
+        $defResult = Restore-DefenderProtection
     }
-
     "3" {
-        Write-Host "  Defender step skipped." -ForegroundColor Yellow
+        Write-Log "  Defender step skipped." Yellow
+        $defResult = @{ Mode = 'SKIPPED' }
     }
-
     default {
-        Write-Host "  Invalid choice. Defender step skipped." -ForegroundColor Yellow
+        Write-Log "  Invalid choice. Defender step skipped." Yellow
+        $defResult = @{ Mode = 'SKIPPED' }
     }
 }
 
-# Error report
-if (Test-Path $errorLog) {
-    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-Host "  [WARNING] $errorCount errors occurred. Check log: $errorLog" -ForegroundColor Yellow
+$null = Report-Errors
+$elapsed = (Get-Date) - $script:StepStart
+Write-Tick ("[1/5] Windows Defender ({0})" -f $defResult.Mode) $elapsed
+$script:StepResults[1] = [pscustomobject]@{ Number=1; Name='Windows Defender'; Elapsed=$elapsed; Details=$defResult }
+
+# =============================================================================
+# STEP 2 - DEVICE CLEANUP
+# =============================================================================
+Invoke-Step 2 'Device Cleanup' {
+    Set-ErrorLog 'sigma_device_cleanup_errors.log'
+    $removedUnknown = 0
+    $removedGhost = 0
+
+    Update-Dashboard -Percent 5 -Current "Scanning for unknown devices..."
+    $unknown = @(Get-PnpDevice | Where-Object { $_.Status -eq 'Unknown' })
+    if ($unknown.Count -eq 0) {
+        Update-Dashboard -Percent 25 -Current "No unknown devices."
     } else {
-        Remove-Item $errorLog -Force
-    }
-}
-
-Complete-SubProgress -Activity "Windows Defender"
-Write-OverallProgress -Status "Windows Defender step complete" -SubPercent 100
-
-# =============================================================================
-# STEP 2 - REMOVE UNKNOWN + GHOST DEVICES
-# =============================================================================
-$script:CurrentStep = 2
-Write-OverallProgress -Status "Device Cleanup" -SubPercent 0
-
-$errorLog = "$env:TEMP\sigma_device_cleanup_errors.log"
-if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
-
-# --- 2a. Unknown devices (auto) ---
-Write-SubProgress -Activity "Device Cleanup" -Status "Searching for 'Unknown' status devices..." -PercentComplete 5
-$unknownDevices = @(Get-PnpDevice | Where-Object { $_.Status -eq 'Unknown' })
-
-if ($unknownDevices.Count -eq 0) {
-    Write-SubProgress -Activity "Device Cleanup" -Status "No unknown devices found." -PercentComplete 25
-} else {
-    $i = 0; $n = $unknownDevices.Count
-    foreach ($dev in $unknownDevices) {
-        $i++
-        $pct = 5 + [math]::Round($i / $n * 20)
-        Write-SubProgress -Activity "Device Cleanup" -Status "Removing unknown: $($dev.FriendlyName) ($i/$n)" -PercentComplete $pct
-        pnputil /remove-device $dev.InstanceId 2>> $errorLog | Out-Null
-    }
-}
-
-# --- 2b. Ghost devices (with YES prompt - preserved from original) ---
-Write-SubProgress -Activity "Device Cleanup" -Status "Searching for non-present 'ghost' devices..." -PercentComplete 30
-$ghostDevices = @(Get-PnpDevice | Where-Object { $_.Present -eq $false })
-
-if ($ghostDevices.Count -eq 0) {
-    Write-SubProgress -Activity "Device Cleanup" -Status "No ghost devices found." -PercentComplete 75
-} else {
-    # Kill the progress bars before writing the ghost list to the console.
-    Reset-AllProgress
-    Write-Host ""
-    Write-Host "  Ghost devices found:" -ForegroundColor Cyan
-    foreach ($dev in $ghostDevices) {
-        Write-Host "    - $($dev.FriendlyName) (Status: $($dev.Status))" -ForegroundColor Gray
-    }
-    Write-Host ""
-    Write-Host "[WARNING] Removing ghost devices can break old configurations." -ForegroundColor Red
-    $ghostConfirm = Read-Host "Proceed with ghost device removal? (Type 'YES' to confirm)"
-
-    if ($ghostConfirm -eq "YES") {
-        $i = 0; $n = $ghostDevices.Count
-        foreach ($dev in $ghostDevices) {
+        $i = 0
+        foreach ($d in $unknown) {
             $i++
-            $pct = 30 + [math]::Round($i / $n * 45)
-            Write-SubProgress -Activity "Device Cleanup" -Status "Removing ghost: $($dev.FriendlyName) ($i/$n)" -PercentComplete $pct
-            pnputil /remove-device $dev.InstanceId 2>> $errorLog | Out-Null
+            Update-Dashboard -Percent (5 + [int](20 * $i / $unknown.Count)) -Current ("Removing unknown: {0}" -f $d.FriendlyName)
+            pnputil /remove-device $d.InstanceId 2>> $script:errorLog | Out-Null
+            $removedUnknown++
         }
-    } else {
-        Write-Host "  Ghost device removal skipped." -ForegroundColor Yellow
     }
-}
 
-# --- 2c. Rescan for new hardware ---
-Write-SubProgress -Activity "Device Cleanup" -Status "Rescanning for hardware changes..." -PercentComplete 95
-pnputil /scan-devices 2>> $errorLog | Out-Null
-
-# Error report (preserved from original script)
-if (Test-Path $errorLog) {
-    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-Host "  [WARNING] $errorCount errors occurred. Check log: $errorLog" -ForegroundColor Yellow
+    Update-Dashboard -Percent 30 -Current "Scanning for ghost devices..."
+    $ghost = @(Get-PnpDevice | Where-Object { $_.Present -eq $false })
+    if ($ghost.Count -eq 0) {
+        Update-Dashboard -Percent 75 -Current "No ghost devices."
     } else {
-        Remove-Item $errorLog -Force
-    }
-}
-
-Complete-SubProgress -Activity "Device Cleanup"
-Write-OverallProgress -Status "Device Cleanup complete" -SubPercent 100
-Write-Host "  [2/5] Device Cleanup ............................ DONE" -ForegroundColor Green
-
-# =============================================================================
-# STEP 3 - TELEMETRY & TRACKING REMOVAL
-# =============================================================================
-$script:CurrentStep = 3
-Write-OverallProgress -Status "Telemetry & Tracking Removal" -SubPercent 0
-
-$errorLog = "$env:TEMP\sigma_privacy_errors.log"
-if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
-
-# --- 3a. Telemetry Registry keys ---
-Write-SubProgress -Activity "Telemetry Removal" -Status "Removing Telemetry Registry keys..." -PercentComplete 5
-
-$telemetryRegPaths = @(
-    "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
-    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection",
-    "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Policies\DataCollection"
-)
-foreach ($path in $telemetryRegPaths) {
-    New-Item -Path $path -Force -ErrorAction SilentlyContinue | Out-Null
-    New-ItemProperty -Path $path -Name "AllowTelemetry" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-}
-
-New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\PolicyManager\default\WiFi\AllowWiFiHotSpotReporting" -Name "value" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config" -Name "AutoConnectAllowedOEM" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy" -Name "TailoredExperiencesWithDiagnosticDataEnabled" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-
-# --- 3b. Telemetry services ---
-Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Telemetry Services..." -PercentComplete 30
-$telemetryServices = @("DiagTrack", "dmwappushservice")
-foreach ($service in $telemetryServices) {
-    Stop-Service $service -ErrorAction SilentlyContinue 2>> $errorLog
-    Set-Service  $service -StartupType Disabled -ErrorAction SilentlyContinue 2>> $errorLog
-}
-
-# --- 3c. Telemetry scheduled tasks ---
-Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Telemetry Scheduled Tasks..." -PercentComplete 50
-$telemetryTasks = @(
-    "\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
-    "\Microsoft\Windows\Application Experience\ProgramDataUpdater",
-    "\Microsoft\Windows\Application Experience\StartupAppTask",
-    "\Microsoft\Windows\Customer Experience Improvement Program\Consolidator",
-    "\Microsoft\Windows\Customer Experience Improvement Program\BthSQM",
-    "\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip",
-    "\Microsoft\Windows\Windows Error Reporting\QueueReporting"
-)
-foreach ($task in $telemetryTasks) {
-    Disable-ScheduledTask -TaskPath (Split-Path $task -Parent) -TaskName (Split-Path $task -Leaf) -ErrorAction SilentlyContinue 2>> $errorLog
-}
-
-# --- 3d. Background App tasks (global) ---
-Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Background App Tasks (global)..." -PercentComplete 70
-New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Force -ErrorAction SilentlyContinue | Out-Null
-New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsRunInBackground" -Value 2 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-
-# --- 3e. Windows Error Reporting ---
-Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Windows Error Reporting..." -PercentComplete 85
-New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Force -ErrorAction SilentlyContinue | Out-Null
-New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Name "Disabled" -Value 1 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-
-Set-Service  "WerSvc" -StartupType Disabled -ErrorAction SilentlyContinue 2>> $errorLog
-Stop-Service "WerSvc" -ErrorAction SilentlyContinue 2>> $errorLog
-
-# --- 3f. Task Scheduler history logging ---
-Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Task Scheduler history logging..." -PercentComplete 95
-wevtutil set-log "Microsoft-Windows-TaskScheduler/Operational" /enabled:false 2>> $errorLog
-
-# Error report
-if (Test-Path $errorLog) {
-    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-Host "  [WARNING] $errorCount errors occurred. Check log: $errorLog" -ForegroundColor Yellow
-    } else {
-        Remove-Item $errorLog -Force
-    }
-}
-
-Complete-SubProgress -Activity "Telemetry Removal"
-Write-OverallProgress -Status "Telemetry Removal complete" -SubPercent 100
-Write-Host "  [3/5] Telemetry & Tracking Removal .............. DONE" -ForegroundColor Green
-
-# =============================================================================
-# STEP 4 - POWERCfg REGISTRY ONLY
-# =============================================================================
-$script:CurrentStep = 4
-Write-OverallProgress -Status "PowerCfg Registry" -SubPercent 0
-
-$errorLog = "$env:TEMP\sigma_powercfg_registry_errors.log"
-if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
-
-# Helper (preserved from original script)
-function Set-RegistryValue {
-    param(
-        [string]$Path,
-        [string]$Name,
-        $Value,
-        [string]$Type
-    )
-    try {
-        if (-not (Test-Path $Path)) {
-            New-Item -Path $Path -Force | Out-Null
+        Write-Log ""
+        Write-Log "  Ghost devices found:" Cyan
+        foreach ($d in $ghost) { Write-Log ("    - {0}  (Status: {1})" -f $d.FriendlyName, $d.Status) DarkGray }
+        Write-Log ""
+        Write-Log "  Removing ghost devices can break old configurations." Red
+        if (Read-Confirm -Prompt "Proceed with ghost device removal?" -Code 'YES') {
+            $i = 0
+            foreach ($d in $ghost) {
+                $i++
+                Update-Dashboard -Percent (30 + [int](45 * $i / $ghost.Count)) -Current ("Removing ghost: {0}" -f $d.FriendlyName)
+                pnputil /remove-device $d.InstanceId 2>> $script:errorLog | Out-Null
+                $removedGhost++
+            }
+        } else {
+            Write-Log "  Ghost device removal skipped." Yellow
         }
-        New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
     }
-    catch {
-        Add-Content -Path $errorLog -Value $_.Exception.Message
-    }
+
+    Update-Dashboard -Percent 95 -Current "Rescanning hardware..."
+    pnputil /scan-devices 2>> $script:errorLog | Out-Null
+    $null = Report-Errors
+
+    return @{ Unknown = $removedUnknown; Ghost = $removedGhost }
 }
 
-$regPath    = 'HKCU:\Control Panel\PowerCfg'
-$globalPath = 'HKCU:\Control Panel\PowerCfg\GlobalPowerPolicy'
+# =============================================================================
+# STEP 3 - TELEMETRY REMOVAL
+# =============================================================================
+Invoke-Step 3 'Telemetry & Tracking Removal' {
+    Set-ErrorLog 'sigma_privacy_errors.log'
 
-$policiesHex = @'
+    Update-Dashboard -Percent 5 -Current "Writing Telemetry registry keys..."
+    foreach ($p in @(
+        "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection",
+        "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Policies\DataCollection")) {
+        New-Item -Path $p -Force -ErrorAction SilentlyContinue | Out-Null
+        New-ItemProperty -Path $p -Name "AllowTelemetry" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+    }
+    New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+    New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\PolicyManager\default\WiFi\AllowWiFiHotSpotReporting" -Name "value" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+    New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config" -Name "AutoConnectAllowedOEM" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+    New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy" -Name "TailoredExperiencesWithDiagnosticDataEnabled" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+
+    Update-Dashboard -Percent 30 -Current "Disabling telemetry services..."
+    foreach ($s in @("DiagTrack","dmwappushservice")) {
+        Stop-Service $s -ErrorAction SilentlyContinue 2>> $script:errorLog
+        Set-Service  $s -StartupType Disabled -ErrorAction SilentlyContinue 2>> $script:errorLog
+    }
+
+    Update-Dashboard -Percent 50 -Current "Disabling telemetry scheduled tasks..."
+    $tasks = @(
+        "\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
+        "\Microsoft\Windows\Application Experience\ProgramDataUpdater",
+        "\Microsoft\Windows\Application Experience\StartupAppTask",
+        "\Microsoft\Windows\Customer Experience Improvement Program\Consolidator",
+        "\Microsoft\Windows\Customer Experience Improvement Program\BthSQM",
+        "\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip",
+        "\Microsoft\Windows\Windows Error Reporting\QueueReporting")
+    foreach ($t in $tasks) {
+        Disable-ScheduledTask -TaskPath (Split-Path $t -Parent) -TaskName (Split-Path $t -Leaf) -ErrorAction SilentlyContinue 2>> $script:errorLog
+    }
+
+    Update-Dashboard -Percent 70 -Current "Disabling background apps (global)..."
+    New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Force -ErrorAction SilentlyContinue | Out-Null
+    New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsRunInBackground" -Value 2 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+
+    Update-Dashboard -Percent 85 -Current "Disabling Windows Error Reporting..."
+    New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Force -ErrorAction SilentlyContinue | Out-Null
+    New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Name "Disabled" -Value 1 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+    Set-Service  "WerSvc" -StartupType Disabled -ErrorAction SilentlyContinue 2>> $script:errorLog
+    Stop-Service "WerSvc" -ErrorAction SilentlyContinue 2>> $script:errorLog
+
+    Update-Dashboard -Percent 95 -Current "Disabling Task Scheduler history logging..."
+    wevtutil set-log "Microsoft-Windows-TaskScheduler/Operational" /enabled:false 2>> $script:errorLog
+
+    $null = Report-Errors
+    return @{ Services = 2; Tasks = $tasks.Count }
+}
+
+# =============================================================================
+# STEP 4 - POWERCfg REGISTRY
+# =============================================================================
+Invoke-Step 4 'PowerCfg Registry' {
+    Set-ErrorLog 'sigma_powercfg_registry_errors.log'
+
+    $regPath    = 'HKCU:\Control Panel\PowerCfg'
+    $globalPath = 'HKCU:\Control Panel\PowerCfg\GlobalPowerPolicy'
+
+    $policiesHex = @'
 01,00,00,00,02,00,00,00,01,00,00,00,00,00,00,00,02,00,00,00,00,
 00,00,00,00,00,00,00,00,00,00,00,2c,01,00,00,32,32,03,03,04,00,00,00,04,00,
 00,00,00,00,00,00,00,00,00,00,84,03,00,00,2c,01,00,00,00,00,00,00,84,03,00,
 00,00,01,64,64,64,64,00,00
 '@
-
-$policiesBytes = [byte[]](
-    $policiesHex -split ',' |
-    ForEach-Object { [Convert]::ToByte($_.Trim(), 16) }
-)
-
-if ($policiesBytes.Count -ne 80) {
-    Add-Content -Path $errorLog -Value "Policies hex parsed to $($policiesBytes.Count) bytes; expected 80."
-}
-
-# --- 4a. CurrentPowerPolicy = "4" ---
-Write-SubProgress -Activity "PowerCfg Registry" -Status "Writing CurrentPowerPolicy = '4'..." -PercentComplete 30
-Set-RegistryValue -Path $regPath -Name 'CurrentPowerPolicy' -Value '4' -Type String
-
-# --- 4b. GlobalPowerPolicy "Policies" hex ---
-Write-SubProgress -Activity "PowerCfg Registry" -Status "Writing GlobalPowerPolicy 'Policies' hex..." -PercentComplete 70
-Set-RegistryValue -Path $globalPath -Name 'Policies' -Value $policiesBytes -Type Binary
-
-# Error report
-if (Test-Path $errorLog) {
-    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-Host "  [WARNING] $errorCount errors occurred. Check log: $errorLog" -ForegroundColor Yellow
-    } else {
-        Remove-Item $errorLog -Force
+    $policiesBytes = [byte[]](
+        $policiesHex -split ',' | ForEach-Object { [Convert]::ToByte($_.Trim(), 16) }
+    )
+    if ($policiesBytes.Count -ne 80) {
+        Write-ErrLog "Policies hex parsed to $($policiesBytes.Count) bytes; expected 80."
     }
-}
 
-Complete-SubProgress -Activity "PowerCfg Registry"
-Write-OverallProgress -Status "PowerCfg Registry complete" -SubPercent 100
-Write-Host "  [4/5] PowerCfg Registry ......................... DONE" -ForegroundColor Green
+    Update-Dashboard -Percent 30 -Current "Writing CurrentPowerPolicy='4'..."
+    Set-RegistryValue -Path $regPath -Name 'CurrentPowerPolicy' -Value '4' -Type String
+
+    Update-Dashboard -Percent 70 -Current "Writing GlobalPowerPolicy hex..."
+    Set-RegistryValue -Path $globalPath -Name 'Policies' -Value $policiesBytes -Type Binary
+
+    $null = Report-Errors
+    return @{}
+}
 
 # =============================================================================
-# STEP 5 - CPU OPTIMIZATION (AC / DC)
+# STEP 5 - CPU OPTIMIZATION
 # =============================================================================
-$script:CurrentStep = 5
-Write-OverallProgress -Status "CPU Optimization" -SubPercent 0
+Invoke-Step 5 'CPU Optimization' {
+    Set-ErrorLog 'sigma_optimization_errors.log'
 
-$errorLog = "$env:TEMP\sigma_optimization_errors.log"
-if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
+    Update-Dashboard -Percent 3 -Current "Activating Ultimate Performance scheme..."
+    powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>> $script:errorLog | Out-Null
+    powercfg -setactive       e9a42b02-d5df-448d-aa00-03f14749eb61 2>> $script:errorLog | Out-Null
 
-# Save current active power scheme GUID (preserved)
-$originalScheme = (powercfg -getactivescheme) -replace '.*\s([A-F0-9\-]{36}).*', '$1'
-
-# --- 5a. Activate Ultimate Performance power scheme ---
-Write-SubProgress -Activity "CPU Optimization" -Status "Activating Ultimate Performance scheme..." -PercentComplete 3
-powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>> $errorLog
-powercfg -setactive       e9a42b02-d5df-448d-aa00-03f14749eb61 2>> $errorLog
-
-# --- 5b. CPU / Processor settings ---
-$cpuSettings = @{
-    "PROCTHROTTLEMIN"            = 100
-    "PROCTHROTTLEMAX"            = 100
-    "PERFBOOSTMODE"              = 5
-    "CPMINCORES"                 = 100
-    "PERFINCTHRESHOLD"           = 1
-    "PERFDECREASETHRESHOLD"      = 100
-    "PERFINCREASEPOLICY"         = 3
-    "PERFDECREASEPOLICY"         = 0
-    "RESPONSIVENESS"             = 100
-    "PERFORMANCECORES"           = 0
-    "PERFEPP"                    = 0
-    "IDLEDEMOTE"                 = 0
-    "IDLEPROMOTE"                = 100
-    "PERFBOOSTPOL"               = 100
-    "SHORTTHREADBOOST"           = 3
-    "HETEROPOLICY"               = 0
-    "PERFINCRES"                 = 0
-    "PERFDECRES"                 = 0
-    "RESPENABLETHRESHOLD"        = 100
-    "RESPPERFFLOOR"              = 100
-    "IDLESTATE"                  = 0
-    "PERFAUTONOMOUS"             = 0
-    "PERFAUTONOMOUSACTIVEWINDOW" = 100
-    "CPMAXCORES"                 = 100
-    "CPEPP"                      = 0
-    "CPPARKING"                  = 0
-    "CPPARKED"                   = 0
-    "CPCONCURRENCY"              = 100
-    "CPHEADROOM"                 = 100
-    "CPLATENCY"                  = 100
-    "CPLOAD"                     = 100
-    "CPREQUESTS"                 = 100
-    "CPRANDOM"                   = 0
-    "MAXFREQ"                    = 0
-    "MINFREQ"                    = 0
-    "SCHEDPOLICY"                = 2
-    "SHORTTHREADSCHED"           = 2
-    "STARTPOLICY"                = 0
-    "STOPPOLICY"                 = 0
-    "HETEROEPP"                  = 0
-    "HETEROPROCESSPOLICY"        = 0
-    "HETEROTHREADPOLICY"         = 0
-    "PERFDUTYCYCLING"            = 100
-    "PERFDPC"                    = 1
-    "PERFEPPBOOST"               = 100
-    "PERFEPPBACKOFF"             = 100
-    "PERFHISTORY"                = 0
-    "PERFCHECK"                  = 0
-    "PERFLATENCY"                = 100
-    "PERFAUTONOMOUSFREQUENCY"    = 0
-}
-
-$cpuKeys  = @($cpuSettings.Keys)
-$cpuTotal = $cpuKeys.Count
-$cpuIndex = 0
-
-foreach ($key in $cpuKeys) {
-    $cpuIndex++
-    $pct = 5 + [math]::Round($cpuIndex / $cpuTotal * 93)
-    Write-SubProgress -Activity "CPU Optimization" -Status "Applying: $key ($cpuIndex/$cpuTotal)" -PercentComplete $pct
-    powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR $key $cpuSettings[$key] 2>> $errorLog
-    powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR $key $cpuSettings[$key] 2>> $errorLog
-}
-
-# --- 5c. Extra processor GUID ---
-Write-SubProgress -Activity "CPU Optimization" -Status "Applying extra processor GUID..." -PercentComplete 98
-powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 94d3a615-a899-4ac5-ae2b-e4d8f634367f 1 2>> $errorLog
-powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 94d3a615-a899-4ac5-ae2b-e4d8f634367f 1 2>> $errorLog
-
-# --- 5d. Final commit ---
-Write-SubProgress -Activity "CPU Optimization" -Status "Committing power scheme..." -PercentComplete 99
-powercfg -setactive SCHEME_CURRENT 2>> $errorLog
-
-# Error report
-if (Test-Path $errorLog) {
-    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-Host "  [WARNING] $errorCount errors occurred. Check log: $errorLog" -ForegroundColor Yellow
-    } else {
-        Remove-Item $errorLog -Force
+    $cpuSettings = [ordered]@{
+        "PROCTHROTTLEMIN"=100; "PROCTHROTTLEMAX"=100; "PERFBOOSTMODE"=5
+        "CPMINCORES"=100; "PERFINCTHRESHOLD"=1; "PERFDECREASETHRESHOLD"=100
+        "PERFINCREASEPOLICY"=3; "PERFDECREASEPOLICY"=0; "RESPONSIVENESS"=100
+        "PERFORMANCECORES"=0; "PERFEPP"=0; "IDLEDEMOTE"=0; "IDLEPROMOTE"=100
+        "PERFBOOSTPOL"=100; "SHORTTHREADBOOST"=3; "HETEROPOLICY"=0
+        "PERFINCRES"=0; "PERFDECRES"=0; "RESPENABLETHRESHOLD"=100
+        "RESPPERFFLOOR"=100; "IDLESTATE"=0; "PERFAUTONOMOUS"=0
+        "PERFAUTONOMOUSACTIVEWINDOW"=100; "CPMAXCORES"=100; "CPEPP"=0
+        "CPPARKING"=0; "CPPARKED"=0; "CPCONCURRENCY"=100; "CPHEADROOM"=100
+        "CPLATENCY"=100; "CPLOAD"=100; "CPREQUESTS"=100; "CPRANDOM"=0
+        "MAXFREQ"=0; "MINFREQ"=0; "SCHEDPOLICY"=2; "SHORTTHREADSCHED"=2
+        "STARTPOLICY"=0; "STOPPOLICY"=0; "HETEROEPP"=0
+        "HETEROPROCESSPOLICY"=0; "HETEROTHREADPOLICY"=0
+        "PERFDUTYCYCLING"=100; "PERFDPC"=1; "PERFEPPBOOST"=100
+        "PERFEPPBACKOFF"=100; "PERFHISTORY"=0; "PERFCHECK"=0
+        "PERFLATENCY"=100; "PERFAUTONOMOUSFREQUENCY"=0
     }
+    $keys = @($cpuSettings.Keys)
+    $total = $keys.Count
+    $idx = 0
+    foreach ($k in $keys) {
+        $idx++
+        Update-Dashboard -Percent (5 + [int](93 * $idx / $total)) -Current ("Applying: {0} ({1}/{2})" -f $k, $idx, $total)
+        powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR $k $cpuSettings[$k] 2>> $script:errorLog | Out-Null
+        powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR $k $cpuSettings[$k] 2>> $script:errorLog | Out-Null
+    }
+
+    Update-Dashboard -Percent 98 -Current "Applying extra processor GUID..."
+    powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 94d3a615-a899-4ac5-ae2b-e4d8f634367f 1 2>> $script:errorLog | Out-Null
+    powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 94d3a615-a899-4ac5-ae2b-e4d8f634367f 1 2>> $script:errorLog | Out-Null
+
+    Update-Dashboard -Percent 99 -Current "Committing power scheme..."
+    powercfg -setactive SCHEME_CURRENT 2>> $script:errorLog | Out-Null
+
+    $null = Report-Errors
+    return @{ Settings = $total }
 }
 
-Complete-SubProgress -Activity "CPU Optimization"
-Write-OverallProgress -Status "CPU Optimization complete" -SubPercent 100
-Write-Host "  [5/5] CPU Optimization .......................... DONE" -ForegroundColor Green
-
 # =============================================================================
-# FINAL SUMMARY
+# SUMMARY
 # =============================================================================
-Reset-AllProgress
-
-Write-Host ""
-Write-Host "========== SIGMA PERFORMANCES - SUMMARY ==========" -ForegroundColor Green
-Write-Host "   [1/5] Windows Defender (disable / restore) ...... OK" -ForegroundColor Green
-Write-Host "   [2/5] Device Cleanup ............................ OK" -ForegroundColor Green
-Write-Host "   [3/5] Telemetry & Tracking Removal .............. OK" -ForegroundColor Green
-Write-Host "   [4/5] PowerCfg Registry ......................... OK" -ForegroundColor Green
-Write-Host "   [5/5] CPU Optimization .......................... OK" -ForegroundColor Green
-Write-Host ""
-Write-Host "[SUCCESS] All optimizations applied." -ForegroundColor Green
-Write-Host "[INFO] System reboot required." -ForegroundColor Yellow
-Write-Host ""
-Write-Host "I hope you created a restore point!" -ForegroundColor Magenta
-Write-Host "Have a good day!" -ForegroundColor Cyan
-Write-Host ""
-
-# =============================================================================
-# REBOOT PROMPT 
-# =============================================================================
-$rebootChoice = Read-Host "Press R to reboot now, or Q to quit"
-
-if ($rebootChoice -eq "R" -or $rebootChoice -eq "r") {
-    shutdown /r /f /t 0
-} else {
-    exit 0
-}
+Write-Log ""
+Write-Log "  ================================================================" DarkCyan
+Write-Log "    SIGMA PERFORMANCES · COMPLETE" Green
+Write-Log
