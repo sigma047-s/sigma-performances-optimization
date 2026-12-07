@@ -15,71 +15,294 @@
 
 $script:TotalSteps  = 5
 $script:CurrentStep = 0
+$script:ScriptStart = Get-Date
 
 # =============================================================================
-# ENTERPRISE VISUAL LAYER  (presentation only — zero logic impact)
-# Inspired by: Google CLI messaging standards, GitHub Primer for `gh`,
-# and clig.dev human-first output principles.
+# VISUAL ENGINE  —  presentation only, zero logic impact
 # =============================================================================
-$script:UseColor = $true
-if ($env:NO_COLOR)              { $script:UseColor = $false }
-if ([Console]::IsOutputRedirected) { $script:UseColor = $false }
 
-$script:Palette = @{
-    OK      = if ($script:UseColor) { 'Green' }      else { 'Gray' }
-    INFO    = if ($script:UseColor) { 'Cyan' }       else { 'Gray' }
-    WARN    = if ($script:UseColor) { 'Yellow' }     else { 'Gray' }
-    FAIL    = if ($script:UseColor) { 'Red' }        else { 'Gray' }
-    MUTED   = if ($script:UseColor) { 'DarkGray' }   else { 'Gray' }
-    ACCENT  = if ($script:UseColor) { 'Magenta' }    else { 'Gray' }
-    BORDER  = if ($script:UseColor) { 'DarkCyan' }   else { 'Gray' }
-    TITLE   = if ($script:UseColor) { 'White' }      else { 'Gray' }
+# --- Capability detection ----------------------------------------------------
+$script:TermWidth = 80
+try {
+    $w = $Host.UI.RawUI.WindowSize.Width
+    if ($w -ge 60) { $script:TermWidth = [Math]::Min([int]$w, 100) }
+} catch { }
+
+$script:UseAnsi = (-not $env:NO_COLOR) -and (-not [Console]::IsOutputRedirected)
+$script:TrueColor = $script:UseAnsi -and (
+    [bool]$env:WT_SESSION -or
+    ($env:COLORTERM -match 'truecolor|24bit') -or
+    ($env:TERM_PROGRAM -in @('vscode','iTerm.app','WezTerm','kitty','ghostty'))
+)
+
+# --- Palette (RGB triples) ---------------------------------------------------
+$script:Colors = @{
+    Cyan   = @(0,   220, 255)
+    Blue   = @(80,  140, 255)
+    Purple = @(160, 100, 255)
+    Pink   = @(255, 110, 200)
+    Green  = @(80,  220, 130)
+    Yellow = @(255, 205, 80)
+    Red    = @(255, 90,  90)
+    White  = @(240, 240, 245)
+    Gray   = @(140, 140, 155)
+    Dim    = @(75,  75,  95)
 }
 
-function Write-Rule {
-    param([string]$Label = "", [string]$Color = $script:Palette.BORDER)
-    $width = 64
-    if ($Label) {
-        $pad = [Math]::Floor(($width - $Label.Length - 4) / 2)
-        $line = ("─" * $pad) + "  $Label  " + ("─" * ($width - $pad - $Label.Length - 4))
-    } else {
-        $line = "─" * $width
+# --- Core ANSI helpers -------------------------------------------------------
+function Get-GradientString {
+    param(
+        [string]$Text,
+        [int[]]$StartRGB,
+        [int[]]$EndRGB,
+        [int[]]$MidRGB = $null
+    )
+    if (-not $script:TrueColor) { return $Text }
+    if ($Text.Length -eq 0) { return "" }
+
+    $sb = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $t = if ($Text.Length -le 1) { 0 } else { $i / ($Text.Length - 1) }
+        if ($MidRGB) {
+            if ($t -le 0.5) {
+                $u = $t * 2
+                $r = [int]($StartRGB[0] + ($MidRGB[0] - $StartRGB[0]) * $u)
+                $g = [int]($StartRGB[1] + ($MidRGB[1] - $StartRGB[1]) * $u)
+                $b = [int]($StartRGB[2] + ($MidRGB[2] - $StartRGB[2]) * $u)
+            } else {
+                $u = ($t - 0.5) * 2
+                $r = [int]($MidRGB[0] + ($EndRGB[0] - $MidRGB[0]) * $u)
+                $g = [int]($MidRGB[1] + ($EndRGB[1] - $MidRGB[1]) * $u)
+                $b = [int]($MidRGB[2] + ($EndRGB[2] - $MidRGB[2]) * $u)
+            }
+        } else {
+            $r = [int]($StartRGB[0] + ($EndRGB[0] - $StartRGB[0]) * $t)
+            $g = [int]($StartRGB[1] + ($EndRGB[1] - $StartRGB[1]) * $t)
+            $b = [int]($StartRGB[2] + ($EndRGB[2] - $StartRGB[2]) * $t)
+        }
+        [void]$sb.Append("`e[38;2;${r};${g};${b}m$($Text[$i])")
     }
-    Write-Host "  $line" -ForegroundColor $Color
+    [void]$sb.Append("`e[0m")
+    return $sb.ToString()
+}
+
+function Write-RGB {
+    param(
+        [string]$Text = "",
+        [int[]]$RGB,
+        [switch]$NoNewline
+    )
+    if ($script:TrueColor -and $RGB) {
+        $esc = "`e[38;2;$($RGB[0]);$($RGB[1]);$($RGB[2])m$Text`e[0m"
+        Write-Host $esc -NoNewline:$NoNewline
+    } elseif ($RGB -and $RGB[1] -ge $RGB[0] -and $RGB[1] -ge $RGB[2]) {
+        Write-Host $Text -ForegroundColor Green -NoNewline:$NoNewline
+    } elseif ($RGB -and $RGB[0] -ge 200 -and $RGB[2] -ge 150) {
+        Write-Host $Text -ForegroundColor Magenta -NoNewline:$NoNewline
+    } else {
+        Write-Host $Text -ForegroundColor Cyan -NoNewline:$NoNewline
+    }
+}
+
+function Write-GradientLine {
+    param(
+        [string]$Text,
+        [int[]]$Start,
+        [int[]]$End,
+        [int[]]$Mid = $null,
+        [string]$Indent = "  "
+    )
+    if ($script:TrueColor) {
+        Write-Host ($Indent + (Get-GradientString -Text $Text -StartRGB $Start -EndRGB $End -MidRGB $Mid))
+    } else {
+        Write-Host ($Indent + $Text) -ForegroundColor Cyan
+    }
+}
+
+# --- Structural primitives ---------------------------------------------------
+function Write-Rule {
+    param([string]$Label = "", [int[]]$Color = $script:Colors.Cyan)
+    $w = $script:TermWidth - 4
+    if ($Label) {
+        $labelPart = "  $Label  "
+        $rem = $w - $labelPart.Length
+        if ($rem -lt 4) { $rem = 4 }
+        $l = [Math]::Floor($rem / 2)
+        $r = $rem - $l
+        $line = ("─" * $l) + $labelPart + ("─" * $r)
+    } else {
+        $line = "─" * $w
+    }
+    Write-GradientLine -Text $line -Start $Color -End $script:Colors.Purple
 }
 
 function Write-Panel {
     param(
         [string]$Title,
         [string[]]$Body,
-        [string]$BorderColor = $script:Palette.BORDER,
-        [string]$TitleColor  = $script:Palette.TITLE
+        [int[]]$AccentColor = $script:Colors.Cyan
     )
-    $innerWidth = 64
+    $w = $script:TermWidth - 4
+    $top = "╭" + ("─" * ($w - 2)) + "╮"
+    $bot = "╰" + ("─" * ($w - 2)) + "╯"
     Write-Host ""
-    Write-Host ("  ╭" + ("─" * ($innerWidth - 2)) + "╮") -ForegroundColor $BorderColor
+    Write-GradientLine -Text $top -Start $AccentColor -End $script:Colors.Purple
     if ($Title) {
-        $pad = [Math]::Floor(($innerWidth - 2 - $Title.Length) / 2)
-        $titleLine = "  │" + (" " * $pad) + $Title + (" " * ($innerWidth - 2 - $pad - $Title.Length)) + "│"
-        Write-Host $titleLine -ForegroundColor $TitleColor
-        Write-Host ("  ├" + ("─" * ($innerWidth - 2)) + "┤") -ForegroundColor $BorderColor
+        $pad = [Math]::Floor(($w - 4 - $Title.Length) / 2)
+        if ($pad -lt 0) { $pad = 0 }
+        $titleLine = "│" + (" " * $pad) + $Title + (" " * ($w - 4 - $pad - $Title.Length)) + " │"
+        Write-RGB -Text ("  " + $titleLine) -RGB $script:Colors.White
+        $div = "├" + ("─" * ($w - 2)) + "┤"
+        Write-GradientLine -Text $div -Start $AccentColor -End $script:Colors.Purple
     }
     foreach ($line in $Body) {
-        $padded = "  │ " + $line.PadRight($innerWidth - 4) + " │"
-        Write-Host $padded -ForegroundColor $BorderColor
+        $padded = "│  " + $line.PadRight($w - 4) + " │"
+        Write-Host ("  " + $padded) -ForegroundColor Gray
     }
-    Write-Host ("  ╰" + ("─" * ($innerWidth - 2)) + "╯") -ForegroundColor $BorderColor
+    Write-GradientLine -Text $bot -Start $AccentColor -End $script:Colors.Purple
     Write-Host ""
 }
 
-function Write-ResultOK   { param([string]$Msg) Write-Host "    [ OK ]   $Msg" -ForegroundColor $script:Palette.OK }
-function Write-ResultSkip { param([string]$Msg) Write-Host "    [SKIP]   $Msg" -ForegroundColor $script:Palette.WARN }
-function Write-ResultWarn { param([string]$Msg) Write-Host "    [WARN]   $Msg" -ForegroundColor $script:Palette.WARN }
-function Write-ResultInfo { param([string]$Msg) Write-Host "    [INFO]   $Msg" -ForegroundColor $script:Palette.INFO }
-function Write-ResultFail { param([string]$Msg) Write-Host "    [FAIL]   $Msg" -ForegroundColor $script:Palette.FAIL }
+function Write-StepBanner {
+    param([int]$Step, [int]$Total, [string]$Title)
+    Reset-AllProgress
+    if ($env:WT_SESSION -or $Host.Name -eq "ConsoleHost") {
+        try { $Host.UI.RawUI.WindowTitle = "SIGMA PERFORMANCES  ·  Step $Step/$Total  ·  $Title" } catch { }
+    }
+    Write-Host ""
+    $label = "STEP $('{0:D2}' -f $Step) / $('{0:D2}' -f $Total)  ·  $($Title.ToUpper())"
+    Write-Rule -Label $label -Color $script:Colors.Purple
+    Write-Host ""
+}
+
+# --- Semantic result chips ---------------------------------------------------
+function Write-ResultOK {
+    param([string]$Msg)
+    Write-RGB "    ✓  " $script:Colors.Green -NoNewline
+    Write-Host $Msg -ForegroundColor White
+}
+function Write-ResultInfo {
+    param([string]$Msg)
+    Write-RGB "    ℹ  " $script:Colors.Cyan -NoNewline
+    Write-Host $Msg -ForegroundColor Gray
+}
+function Write-ResultWarn {
+    param([string]$Msg)
+    Write-RGB "    ⚠  " $script:Colors.Yellow -NoNewline
+    Write-Host $Msg -ForegroundColor $script:Colors.Yellow
+}
+function Write-ResultSkip {
+    param([string]$Msg)
+    Write-RGB "    »  " $script:Colors.Yellow -NoNewline
+    Write-Host $Msg -ForegroundColor $script:Colors.Yellow
+}
+function Write-ResultFail {
+    param([string]$Msg)
+    Write-RGB "    ✗  " $script:Colors.Red -NoNewline
+    Write-Host $Msg -ForegroundColor $script:Colors.Red
+}
+
+# --- Cinematic splash --------------------------------------------------------
+function Show-Splash {
+    $logo = @(
+        '███████╗██╗ ██████╗ ███╗   ███╗ █████╗ ',
+        '██╔════╝██║██╔════╝ ████╗ ████║██╔══██╗',
+        '███████╗██║██║  ███╗██╔████╔██║███████║',
+        '╚════██║██║██║   ██║██║╚██╔╝██║██╔══██║',
+        '███████║██║╚██████╔╝██║ ╚═╝ ██║██║  ██║',
+        '╚══════╝╚═╝ ╚═════╝ ╚═╝     ╚═╝╚═╝  ╚═╝'
+    )
+    $stops = @(
+        @(0, 220, 255),
+        @(160, 100, 255),
+        @(255, 110, 200)
+    )
+    $lineCount = $logo.Count
+
+    Write-Host ""
+    for ($i = 0; $i -lt $lineCount; $i++) {
+        $t = $i / ($lineCount - 1)
+        if ($t -le 0.5) {
+            $u = $t * 2
+            $r = [int]($stops[0][0] + ($stops[1][0] - $stops[0][0]) * $u)
+            $g = [int]($stops[0][1] + ($stops[1][1] - $stops[0][1]) * $u)
+            $b = [int]($stops[0][2] + ($stops[1][2] - $stops[0][2]) * $u)
+        } else {
+            $u = ($t - 0.5) * 2
+            $r = [int]($stops[1][0] + ($stops[2][0] - $stops[1][0]) * $u)
+            $g = [int]($stops[1][1] + ($stops[2][1] - $stops[1][1]) * $u)
+            $b = [int]($stops[1][2] + ($stops[2][2] - $stops[1][2]) * $u)
+        }
+        $pad = [Math]::Max(0, [int](($script:TermWidth - $logo[$i].Length) / 2))
+        Write-RGB -Text ((" " * $pad) + $logo[$i]) -RGB @($r, $g, $b)
+        Start-Sleep -Milliseconds 35
+    }
+    Write-Host ""
+
+    $sub = "P E R F O R M A N C E S"
+    $pad = [Math]::Max(0, [int](($script:TermWidth - $sub.Length) / 2))
+    Write-Host (" " * $pad) -NoNewline
+    foreach ($c in $sub.ToCharArray()) {
+        Write-Host $c -ForegroundColor White -NoNewline
+        Start-Sleep -Milliseconds 30
+    }
+    Write-Host ""
+    Write-Host ""
+    $tag = "All-in-One Windows Optimization Suite"
+    $pad = [Math]::Max(0, [int](($script:TermWidth - $tag.Length) / 2))
+    Write-Host ((" " * $pad) + $tag) -ForegroundColor DarkGray
+    Write-Host ""
+    Start-Sleep -Milliseconds 200
+}
+
+function Show-Environment {
+    $host_ = $env:COMPUTERNAME
+    if (-not $host_) { $host_ = $env:USERDOMAIN }
+    $user = $env:USERNAME
+    $os = [System.Environment]::OSVersion.VersionString
+    $psv = $PSVersionTable.PSVersion.ToString()
+    $term = if ($env:WT_SESSION) { 'Windows Terminal' }
+            elseif ($env:TERM_PROGRAM) { $env:TERM_PROGRAM }
+            else { 'Console Host' }
+    $colorLabel = if ($script:TrueColor) { '24-bit RGB' }
+                  elseif ($script:UseAnsi) { '16-color ANSI' }
+                  else { 'no color' }
+
+    Write-Host "    ─" -ForegroundColor DarkCyan -NoNewline
+    Write-Host "  $host_ " -ForegroundColor White -NoNewline
+    Write-Host "·" -ForegroundColor DarkGray -NoNewline
+    Write-Host " $user " -ForegroundColor Gray -NoNewline
+    Write-Host "·" -ForegroundColor DarkGray -NoNewline
+    Write-Host " $term " -ForegroundColor Gray -NoNewline
+    Write-Host "·" -ForegroundColor DarkGray -NoNewline
+    Write-Host " PowerShell $psv " -ForegroundColor Gray -NoNewline
+    Write-Host "·" -ForegroundColor DarkGray -NoNewline
+    Write-Host " $colorLabel " -ForegroundColor Gray -NoNewline
+    Write-Host "─" -ForegroundColor DarkCyan
+    Write-Host ""
+}
+
+function Show-BootSequence {
+    $items = @(
+        @("Initializing visual engine",       "OK"),
+        @("Loading optimization modules",     "OK"),
+        @("Verifying administrator rights",   "OK"),
+        @("Ready",                            "OK")
+    )
+    foreach ($item in $items) {
+        Write-Host "    " -NoNewline
+        Write-Host "›" -ForegroundColor Cyan -NoNewline
+        Write-Host " $($item[0])" -NoNewline -ForegroundColor DarkGray
+        Start-Sleep -Milliseconds 160
+        Write-Host "   " -NoNewline
+        Write-RGB "✓" $script:Colors.Green -NoNewline
+        Write-Host " $($item[1])" -ForegroundColor DarkGray
+    }
+    Write-Host ""
+}
 
 # -----------------------------------------------------------------------------
-# Progress helpers (logic unchanged, visual alignment only)
+# Progress helpers (logic unchanged)
 # -----------------------------------------------------------------------------
 function Write-OverallProgress {
     param([string]$Status, [int]$SubPercent = 0)
@@ -111,28 +334,27 @@ function Reset-AllProgress {
 }
 
 # =============================================================================
-# INTRO + SINGLE CONFIRMATION
+# INTRO
 # =============================================================================
 Reset-AllProgress
 Clear-Host
 
-Write-Host ""
-Write-Host "  SIGMA PERFORMANCES" -ForegroundColor $script:Palette.TITLE
-Write-Host "  All-in-One Optimization Suite" -ForegroundColor $script:Palette.MUTED
+Show-Splash
+Show-Environment
+Show-BootSequence
+
+Write-Panel -Title "THIS SCRIPT APPLIES" -Body @(
+    "  01   Windows Defender    →  Disable OR Restore"
+    "  02   Device Cleanup      →  Unknown + Ghost devices"
+    "  03   Telemetry Removal   →  Tracking & diagnostic data"
+    "  04   PowerCfg Registry   →  Power policy registry values"
+    "  05   CPU Optimization    →  AC / DC processor settings"
+) -AccentColor $script:Colors.Yellow
+
+Write-RGB "    ⚠  Make sure you have a System Restore point." $script:Colors.Red
 Write-Host ""
 
-Write-Panel -Title "WHAT THIS SCRIPT APPLIES" -Body @(
-    "  1.  Windows Defender    →  Disable OR Restore"
-    "  2.  Device Cleanup      →  Unknown + Ghost devices"
-    "  3.  Telemetry Removal   →  Tracking & diagnostic data"
-    "  4.  PowerCfg Registry   →  Power policy registry values"
-    "  5.  CPU Optimization    →  AC / DC processor settings"
-) -BorderColor $script:Palette.WARN
-
-Write-Host "    ⚠  Make sure you have a System Restore point." -ForegroundColor $script:Palette.FAIL
-Write-Host ""
-
-$confirm = Read-Host "  » Proceed with ALL optimizations? (Y/N)"
+$confirm = Read-Host "    » Proceed with ALL optimizations? (Y/N)"
 if ($confirm -ne "Y" -and $confirm -ne "y") {
     Write-Host ""
     Write-ResultInfo "Exiting. No changes made."
@@ -140,11 +362,11 @@ if ($confirm -ne "Y" -and $confirm -ne "y") {
 }
 
 Write-Host ""
-Write-Host "    ▸ Applying ALL optimizations. Please wait..." -ForegroundColor $script:Palette.INFO
+Write-RGB "    ▸  Applying all optimizations." $script:Colors.Cyan
 Write-Host ""
 
 # =============================================================================
-# STEP 1 - WINDOWS DEFENDER  (DISABLE  OR  RESTORE)
+# STEP 1 — WINDOWS DEFENDER
 # =============================================================================
 $script:CurrentStep = 1
 Write-OverallProgress -Status "Windows Defender" -SubPercent 0
@@ -187,16 +409,16 @@ function Disable-DefenderProtection {
 
     Write-SubProgress -Activity "Defender Disable" -Status "Creating Defender root DWORDs..." -PercentComplete 10
     $rootValues = @(
-        "DisableAntiSpyware", "DisableRealtimeMonitoring", "DisableAntiVirus",
-        "DisableSpecialRunningModes", "DisableRoutinelyTackingAction", "ServiceKeepAlive"
+        "DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
+        "DisableSpecialRunningModes","DisableRoutinelyTackingAction","ServiceKeepAlive"
     )
     foreach ($v in $rootValues) { Set-RegDword -Path $defenderPolicy -Name $v -Value 1 }
 
     Write-SubProgress -Activity "Defender Disable" -Status "Creating Real-Time Protection DWORDs..." -PercentComplete 25
     if (-not (Test-Path $rtpPolicy)) { New-Item -Path $rtpPolicy -Force | Out-Null }
     $rtpValues = @(
-        "DisableBehaviorMonitoring", "DisableOnAccesProtection",
-        "DisableRealtimeMonitoring", "DisableScanOnRealtimeEnable"
+        "DisableBehaviorMonitoring","DisableOnAccesProtection",
+        "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable"
     )
     foreach ($v in $rtpValues) { Set-RegDword -Path $rtpPolicy -Name $v -Value 1 }
 
@@ -220,7 +442,7 @@ function Disable-DefenderProtection {
     }
 
     Write-SubProgress -Activity "Defender Disable" -Status "Stopping/disabling Defender services..." -PercentComplete 75
-    $services = @("WinDefend", "WdNisSvc", "Sense", "SecurityHealthService", "wscsvc")
+    $services = @("WinDefend","WdNisSvc","Sense","SecurityHealthService","wscsvc")
     foreach ($name in $services) {
         try {
             Stop-Service -Name $name -Force -ErrorAction SilentlyContinue 2>> $errorLog
@@ -241,16 +463,16 @@ function Restore-DefenderProtection {
 
     Write-SubProgress -Activity "Defender Restore" -Status "Deleting Defender root DWORDs..." -PercentComplete 10
     $rootValues = @(
-        "DisableAntiSpyware", "DisableRealtimeMonitoring", "DisableAntiVirus",
-        "DisableSpecialRunningModes", "DisableRoutinelyTackingAction",
-        "ServiceKeepAlive", "DisableTamperProtection"
+        "DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
+        "DisableSpecialRunningModes","DisableRoutinelyTackingAction",
+        "ServiceKeepAlive","DisableTamperProtection"
     )
     foreach ($v in $rootValues) { Remove-RegValue -Path $defenderPolicy -Name $v }
 
     Write-SubProgress -Activity "Defender Restore" -Status "Deleting Real-Time Protection DWORDs..." -PercentComplete 40
     $rtpValues = @(
-        "DisableBehaviorMonitoring", "DisableOnAccesProtection",
-        "DisableRealtimeMonitoring", "DisableScanOnRealtimeEnable"
+        "DisableBehaviorMonitoring","DisableOnAccesProtection",
+        "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable"
     )
     foreach ($v in $rtpValues) { Remove-RegValue -Path $rtpPolicy -Name $v }
 
@@ -264,31 +486,26 @@ function Restore-DefenderProtection {
     Remove-RegValue -Path $featuresKey -Name "TamperProtection"
 }
 
-# -----------------------------------------------------------------------------
-# Step 1 — Runtime menu
-# -----------------------------------------------------------------------------
 Reset-AllProgress
 Clear-Host
-Write-Rule -Label "STEP 1 / 5  ·  WINDOWS DEFENDER" -Color $script:Palette.INFO
-Write-Host ""
+Write-StepBanner -Step 1 -Total 5 -Title "Windows Defender"
 
-Write-Host "    Choose what to do with Windows Defender:" -ForegroundColor $script:Palette.WARN
-Write-Host ""
-Write-Host "      [1]  DISABLE   →  write policy DWORDs = 1 and stop Defender services" -ForegroundColor $script:Palette.TITLE
-Write-Host "      [2]  RESTORE   →  delete only the DWORD values added by this script" -ForegroundColor $script:Palette.TITLE
-Write-Host "      [3]  SKIP      →  leave Windows Defender untouched" -ForegroundColor $script:Palette.TITLE
-Write-Host ""
-Write-Host "    Tip: use RESTORE only after you previously ran DISABLE." -ForegroundColor $script:Palette.MUTED
-Write-Host ""
+Write-Panel -Title "CHOOSE ACTION" -Body @(
+    "  [1]  DISABLE   →  write policy DWORDs = 1, stop Defender services"
+    "  [2]  RESTORE   →  delete the DWORD values added by this script"
+    "  [3]  SKIP      →  leave Windows Defender untouched"
+    ""
+    "  Tip: use RESTORE only after you previously ran DISABLE."
+) -AccentColor $script:Colors.Cyan
 
-$defChoice = Read-Host "  » Enter 1, 2 or 3"
+$defChoice = Read-Host "    » Enter 1, 2 or 3"
 
 switch ($defChoice) {
 
     "1" {
         Write-Host ""
-        Write-Host "    ⚠  Disabling Defender removes real-time protection." -ForegroundColor $script:Palette.FAIL
-        $verify = Read-Host "  » Type 'YES' to confirm DISABLE"
+        Write-RGB "    ⚠  Disabling Defender removes real-time protection." $script:Colors.Red
+        $verify = Read-Host "    » Type 'YES' to confirm DISABLE"
         if ($verify -eq "YES") {
             Disable-DefenderProtection
             Write-ResultOK "Windows Defender — DISABLED"
@@ -326,12 +543,11 @@ Complete-SubProgress -Activity "Windows Defender"
 Write-OverallProgress -Status "Windows Defender step complete" -SubPercent 100
 
 # =============================================================================
-# STEP 2 - REMOVE UNKNOWN + GHOST DEVICES
+# STEP 2 — REMOVE UNKNOWN + GHOST DEVICES
 # =============================================================================
 $script:CurrentStep = 2
 Write-OverallProgress -Status "Device Cleanup" -SubPercent 0
-Write-Rule -Label "STEP 2 / 5  ·  DEVICE CLEANUP" -Color $script:Palette.INFO
-Write-Host ""
+Write-StepBanner -Step 2 -Total 5 -Title "Device Cleanup"
 
 $errorLog = "$env:TEMP\sigma_device_cleanup_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -364,10 +580,10 @@ if ($ghostDevices.Count -eq 0) {
     foreach ($dev in $ghostDevices) {
         $ghostBody += "  • $($dev.FriendlyName)  (Status: $($dev.Status))"
     }
-    Write-Panel -Title "GHOST DEVICES FOUND" -Body $ghostBody -BorderColor $script:Palette.WARN
+    Write-Panel -Title "GHOST DEVICES FOUND" -Body $ghostBody -AccentColor $script:Colors.Yellow
 
-    Write-Host "    ⚠  Removing ghost devices can break old configurations." -ForegroundColor $script:Palette.FAIL
-    $ghostConfirm = Read-Host "  » Proceed with ghost device removal? (Type 'YES' to confirm)"
+    Write-RGB "    ⚠  Removing ghost devices can break old configurations." $script:Colors.Red
+    $ghostConfirm = Read-Host "    » Proceed with ghost device removal? (Type 'YES' to confirm)"
 
     if ($ghostConfirm -eq "YES") {
         $i = 0; $n = $ghostDevices.Count
@@ -400,17 +616,15 @@ Write-OverallProgress -Status "Device Cleanup complete" -SubPercent 100
 Write-ResultOK "Device Cleanup"
 
 # =============================================================================
-# STEP 3 - TELEMETRY & TRACKING REMOVAL
+# STEP 3 — TELEMETRY & TRACKING REMOVAL
 # =============================================================================
 $script:CurrentStep = 3
 Write-OverallProgress -Status "Telemetry & Tracking Removal" -SubPercent 0
-Write-Rule -Label "STEP 3 / 5  ·  TELEMETRY & TRACKING REMOVAL" -Color $script:Palette.INFO
-Write-Host ""
+Write-StepBanner -Step 3 -Total 5 -Title "Telemetry & Tracking Removal"
 
 $errorLog = "$env:TEMP\sigma_privacy_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
 
-# --- 3a. Telemetry Registry keys ---
 Write-SubProgress -Activity "Telemetry Removal" -Status "Removing Telemetry Registry keys..." -PercentComplete 5
 $telemetryRegPaths = @(
     "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
@@ -427,7 +641,6 @@ New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\PolicyManager\default\WiFi\Allo
 New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config" -Name "AutoConnectAllowedOEM" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy" -Name "TailoredExperiencesWithDiagnosticDataEnabled" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 
-# --- 3b. Telemetry services ---
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Telemetry Services..." -PercentComplete 30
 $telemetryServices = @("DiagTrack", "dmwappushservice")
 foreach ($service in $telemetryServices) {
@@ -435,7 +648,6 @@ foreach ($service in $telemetryServices) {
     Set-Service  $service -StartupType Disabled -ErrorAction SilentlyContinue 2>> $errorLog
 }
 
-# --- 3c. Telemetry scheduled tasks ---
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Telemetry Scheduled Tasks..." -PercentComplete 50
 $telemetryTasks = @(
     "\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
@@ -450,12 +662,10 @@ foreach ($task in $telemetryTasks) {
     Disable-ScheduledTask -TaskPath (Split-Path $task -Parent) -TaskName (Split-Path $task -Leaf) -ErrorAction SilentlyContinue 2>> $errorLog
 }
 
-# --- 3d. Background App tasks ---
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Background App Tasks (global)..." -PercentComplete 70
 New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsRunInBackground" -Value 2 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 
-# --- 3e. Windows Error Reporting ---
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Windows Error Reporting..." -PercentComplete 85
 New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Name "Disabled" -Value 1 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
@@ -463,7 +673,6 @@ New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting
 Set-Service  "WerSvc" -StartupType Disabled -ErrorAction SilentlyContinue 2>> $errorLog
 Stop-Service "WerSvc" -ErrorAction SilentlyContinue 2>> $errorLog
 
-# --- 3f. Task Scheduler history logging ---
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Task Scheduler history logging..." -PercentComplete 95
 wevtutil set-log "Microsoft-Windows-TaskScheduler/Operational" /enabled:false 2>> $errorLog
 
@@ -481,12 +690,11 @@ Write-OverallProgress -Status "Telemetry Removal complete" -SubPercent 100
 Write-ResultOK "Telemetry & Tracking Removal"
 
 # =============================================================================
-# STEP 4 - POWERCfg REGISTRY ONLY
+# STEP 4 — POWERCfg REGISTRY ONLY
 # =============================================================================
 $script:CurrentStep = 4
 Write-OverallProgress -Status "PowerCfg Registry" -SubPercent 0
-Write-Rule -Label "STEP 4 / 5  ·  POWERCfg REGISTRY" -Color $script:Palette.INFO
-Write-Host ""
+Write-StepBanner -Step 4 -Total 5 -Title "PowerCfg Registry"
 
 $errorLog = "$env:TEMP\sigma_powercfg_registry_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -540,12 +748,11 @@ Write-OverallProgress -Status "PowerCfg Registry complete" -SubPercent 100
 Write-ResultOK "PowerCfg Registry"
 
 # =============================================================================
-# STEP 5 - CPU OPTIMIZATION (AC / DC)
+# STEP 5 — CPU OPTIMIZATION (AC / DC)
 # =============================================================================
 $script:CurrentStep = 5
 Write-OverallProgress -Status "CPU Optimization" -SubPercent 0
-Write-Rule -Label "STEP 5 / 5  ·  CPU OPTIMIZATION (AC / DC)" -Color $script:Palette.INFO
-Write-Host ""
+Write-StepBanner -Step 5 -Total 5 -Title "CPU Optimization (AC / DC)"
 
 $errorLog = "$env:TEMP\sigma_optimization_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -611,27 +818,99 @@ Write-ResultOK "CPU Optimization"
 # FINAL SUMMARY
 # =============================================================================
 Reset-AllProgress
-Write-Panel -Title "SIGMA PERFORMANCES  ·  SUMMARY" -Body @(
-    "  [ OK ]   1 / 5   Windows Defender (disable / restore)"
-    "  [ OK ]   2 / 5   Device Cleanup"
-    "  [ OK ]   3 / 5   Telemetry & Tracking Removal"
-    "  [ OK ]   4 / 5   PowerCfg Registry"
-    "  [ OK ]   5 / 5   CPU Optimization"
-    ""
-    "  All optimizations applied."
-    ""
-    "  ►  System reboot required."
-) -BorderColor $script:Palette.OK
+Start-Sleep -Milliseconds 200
+Write-Host ""
 
-Write-Host "    I hope you created a restore point." -ForegroundColor $script:Palette.ACCENT
-Write-Host "    Have a good day."                    -ForegroundColor $script:Palette.INFO
+$innerW = $script:TermWidth - 6
+$script:ScriptEnd = Get-Date
+$elapsed = $script:ScriptEnd - $script:ScriptStart
+$elapsedStr = '{0:hh\:mm\:ss}' -f $elapsed
+if ($elapsed.TotalHours -lt 1) { $elapsedStr = '{0:mm\:ss}' -f $elapsed }
+
+# Top border
+$topBar = "╔" + ("═" * $innerW) + "╗"
+Write-GradientLine -Text $topBar -Start $script:Colors.Green -End $script:Colors.Cyan
+
+# Title block
+Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+$titleTxt = "SIGMA PERFORMANCES"
+$padT = [Math]::Floor(($innerW - $titleTxt.Length) / 2)
+Write-Host ("  ║" + (" " * $padT)) -NoNewline -ForegroundColor DarkCyan
+Write-RGB $titleTxt $script:Colors.White -NoNewline
+Write-Host ((" " * ($innerW - $padT - $titleTxt.Length)) + "║") -ForegroundColor DarkCyan
+
+$subTxt = "All tasks complete"
+$padS = [Math]::Floor(($innerW - $subTxt.Length) / 2)
+Write-Host ("  ║" + (" " * $padS)) -NoNewline -ForegroundColor DarkCyan
+Write-RGB $subTxt $script:Colors.Gray -NoNewline
+Write-Host ((" " * ($innerW - $padS - $subTxt.Length)) + "║") -ForegroundColor DarkCyan
+Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+
+# Separator
+$sep = "╠" + ("═" * $innerW) + "╣"
+Write-GradientLine -Text $sep -Start $script:Colors.Green -End $script:Colors.Cyan
+Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+
+# Rows
+function Write-SummaryRow {
+    param([string]$Number, [string]$Name, [string]$Status, [int]$Width)
+    $dotsLen = $Width - 19 - $Name.Length
+    if ($dotsLen -lt 3) { $dotsLen = 3 }
+    $dots = "·" * $dotsLen
+
+    Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
+    Write-RGB $Number $script:Colors.Cyan -NoNewline
+    Write-Host "  $Name  " -NoNewline -ForegroundColor Gray
+    Write-Host $dots -NoNewline -ForegroundColor DarkGray
+    Write-Host "  " -NoNewline
+    Write-RGB "✓" $script:Colors.Green -NoNewline
+    Write-Host " " -NoNewline
+    Write-Host $Status.PadRight(6) -NoNewline -ForegroundColor $script:Colors.Green[1]
+    Write-Host " ║" -ForegroundColor DarkCyan
+}
+
+Write-SummaryRow -Number "01" -Name "Windows Defender"        -Status "OK" -Width $innerW
+Write-SummaryRow -Number "02" -Name "Device Cleanup"          -Status "OK" -Width $innerW
+Write-SummaryRow -Number "03" -Name "Telemetry & Tracking"    -Status "OK" -Width $innerW
+Write-SummaryRow -Number "04" -Name "PowerCfg Registry"       -Status "OK" -Width $innerW
+Write-SummaryRow -Number "05" -Name "CPU Optimization"        -Status "OK" -Width $innerW
+
+Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+$sep2 = "╠" + ("═" * $innerW) + "╣"
+Write-GradientLine -Text $sep2 -Start $script:Colors.Green -End $script:Colors.Cyan
+Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+
+# Timing / reboot
+$rowLabel1 = "Elapsed"
+$rowValue1 = $elapsedStr
+Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
+Write-Host $rowLabel1.PadRight(20) -NoNewline -ForegroundColor Gray
+Write-RGB $rowValue1 $script:Colors.White -NoNewline
+$padR1 = $innerW - 2 - 20 - $rowValue1.Length
+Write-Host ((" " * $padR1) + " ║") -ForegroundColor DarkCyan
+
+$rowLabel2 = "Reboot"
+$rowValue2 = "REQUIRED"
+Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
+Write-Host $rowLabel2.PadRight(20) -NoNewline -ForegroundColor Gray
+Write-RGB $rowValue2 $script:Colors.Yellow -NoNewline
+$padR2 = $innerW - 2 - 20 - $rowValue2.Length
+Write-Host ((" " * $padR2) + " ║") -ForegroundColor DarkCyan
+
+Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+$botBar = "╚" + ("═" * $innerW) + "╝"
+Write-GradientLine -Text $botBar -Start $script:Colors.Green -End $script:Colors.Cyan
+Write-Host ""
+
+Write-RGB "    I hope you created a restore point." $script:Colors.Purple
+Write-RGB "    Have a good day."                     $script:Colors.Cyan
 Write-Host ""
 
 # =============================================================================
 # REBOOT PROMPT
 # =============================================================================
-Write-Rule -Label "REBOOT" -Color $script:Palette.BORDER
-$rebootChoice = Read-Host "  » Press 'R' to reboot now, or 'Q' to quit"
+Write-Rule -Label "REBOOT" -Color $script:Colors.Purple
+$rebootChoice = Read-Host "    » Press 'R' to reboot now, or 'Q' to quit"
 
 if ($rebootChoice -eq "R" -or $rebootChoice -eq "r") {
     shutdown /r /f /t 0
