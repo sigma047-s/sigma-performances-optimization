@@ -122,7 +122,7 @@ Write-Host "  All-in-One Optimization Suite" -ForegroundColor $script:Palette.MU
 Write-Host ""
 
 Write-Panel -Title "WHAT THIS SCRIPT APPLIES" -Body @(
-    "  1.  Windows Defender    →  Disable OR Restore (runtime choice)"
+    "  1.  Windows Defender    →  Disable OR Restore"
     "  2.  Device Cleanup      →  Unknown + Ghost devices"
     "  3.  Telemetry Removal   →  Tracking & diagnostic data"
     "  4.  PowerCfg Registry   →  Power policy registry values"
