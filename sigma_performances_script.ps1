@@ -2,15 +2,6 @@
 
 # =============================================================================
 # SIGMA PERFORMANCES - ALL-IN-ONE OPTIMIZATION SUITE
-# -----------------------------------------------------------------------------
-# Order:
-#   1. Windows Defender  -> DISABLE or RESTORE (menu choice)
-#   2. Device Cleanup    (Unknown + Ghost devices)
-#   3. Telemetry Removal
-#   4. PowerCfg Registry
-#   5. CPU Optimization  (AC / DC)
-#
-# Single 'Y' confirmation at start. Reboot prompt at end.
 # =============================================================================
 
 $script:TotalSteps  = 5
@@ -18,32 +9,50 @@ $script:CurrentStep = 0
 $script:ScriptStart = Get-Date
 
 # =============================================================================
-# VISUAL ENGINE  —  presentation only, zero logic impact
+# VISUAL ENGINE
 # =============================================================================
 
-# ── terminal size: initialised here, refreshed on every draw ─────────────────
-$script:ActualTermWidth = 100
-$script:ContentWidth    = 80
-$script:TermWidth       = 80
+$script:ActualTermWidth = 80
+$script:ContentWidth    = 70
+$script:TermWidth       = 70
 
+# --- Single sample, min-of-both-APIs (safe against either being stale) ------
+function Get-TerminalWidth {
+    $w1 = 0; $w2 = 0
+    try { $w1 = [int][Console]::WindowWidth } catch { }
+    try { $w2 = [int]$Host.UI.RawUI.WindowSize.Width } catch { }
+    $candidates = @($w1, $w2) | Where-Object { $_ -ge 20 }
+    if ($candidates.Count -eq 0) { return 80 }
+    return [int](($candidates | Measure-Object -Minimum).Minimum)
+}
+
+# --- Poll until stable, then set script globals ----------------------------
 function Refresh-TerminalSize {
-    try {
-        $w = [Console]::WindowWidth
-        if ($w -lt 20) { $w = $Host.UI.RawUI.WindowSize.Width }
-        if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
-    } catch {
-        try {
-            $w = $Host.UI.RawUI.WindowSize.Width
-            if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
-        } catch { }
+    $prevW = -1; $stable = 0
+    for ($i = 0; $i -lt 15; $i++) {
+        $w = Get-TerminalWidth
+        if ($w -eq $prevW) {
+            $stable++
+            if ($stable -ge 3) { break }   # 3 consecutive equal samples = settled
+        } else {
+            $stable = 0
+        }
+        $prevW = $w
+        Start-Sleep -Milliseconds 20
     }
-    # Leave >= 6 chars of right-hand breathing room so a scrollbar / off-by-one
-    # column can never push the trailing border character onto a new line.
-    $script:ContentWidth = [Math]::Min($script:ActualTermWidth - 6, 110)
-    if ($script:ContentWidth -lt 30) {
-        $script:ContentWidth = [Math]::Max(20, $script:ActualTermWidth - 4)
-    }
-    $script:TermWidth = $script:ContentWidth
+    $w = Get-TerminalWidth
+    $script:ActualTermWidth = $w
+    # Aggressive safety margin (10 chars) so a scrollbar / off-by-one
+    # can never wrap the last border character onto the next line.
+    $usable = $w - 10
+    if ($usable -lt 30) { $usable = [Math]::Max(20, $w - 4) }
+    $script:ContentWidth = [Math]::Min($usable, 110)
+    $script:TermWidth    = $script:ContentWidth
+}
+
+# --- Full-buffer clear (Clear-Host can leave stale wide-buffer content) ----
+function Clear-TerminalFull {
+    try { [Console]::Clear() } catch { Clear-Host }
 }
 
 function Get-CenteredMargin {
@@ -64,7 +73,6 @@ $script:TrueColor = $script:UseAnsi -and (
     ($env:TERM_PROGRAM -in @('vscode','iTerm.app','WezTerm','kitty','ghostty'))
 )
 
-# --- SAFE PALETTE: real ConsoleColor enums (can be passed to -ForegroundColor)
 $script:Color = @{
     OK     = [System.ConsoleColor]::Green
     INFO   = [System.ConsoleColor]::Cyan
@@ -78,24 +86,15 @@ $script:Color = @{
     DIM    = [System.ConsoleColor]::DarkGray
 }
 
-# --- RGB lookup for truecolor rendering (internal only, never passed to -ForegroundColor)
 $script:RGB = @{
-    Black       = @(0, 0, 0)
-    DarkBlue    = @(0, 80, 180)
-    DarkGreen   = @(0, 130, 60)
-    DarkCyan    = @(0, 130, 130)
-    DarkRed     = @(160, 40, 40)
-    DarkMagenta = @(130, 40, 130)
-    DarkYellow  = @(180, 160, 40)
-    Gray        = @(160, 160, 170)
-    DarkGray    = @(90, 90, 105)
-    Blue        = @(80, 140, 255)
-    Green       = @(80, 220, 130)
-    Cyan        = @(0, 220, 255)
-    Red         = @(255, 90, 90)
-    Magenta     = @(200, 100, 255)
-    Yellow      = @(255, 205, 80)
-    White       = @(240, 240, 245)
+    Black       = @(0, 0, 0);       DarkBlue    = @(0, 80, 180)
+    DarkGreen   = @(0, 130, 60);    DarkCyan    = @(0, 130, 130)
+    DarkRed     = @(160, 40, 40);   DarkMagenta = @(130, 40, 130)
+    DarkYellow  = @(180, 160, 40);  Gray        = @(160, 160, 170)
+    DarkGray    = @(90, 90, 105);   Blue        = @(80, 140, 255)
+    Green       = @(80, 220, 130);  Cyan        = @(0, 220, 255)
+    Red         = @(255, 90, 90);   Magenta     = @(200, 100, 255)
+    Yellow      = @(255, 205, 80);  White       = @(240, 240, 245)
 }
 
 function Get-RGBFromColor {
@@ -105,19 +104,14 @@ function Get-RGBFromColor {
     return @(200, 200, 200)
 }
 
-# --- Gradient builder (ConsoleColor endpoints only) --------------------------
 function Get-GradientString {
-    param(
-        [string]$Text,
-        [System.ConsoleColor]$StartColor,
-        [System.ConsoleColor]$EndColor
-    )
+    param([string]$Text,
+          [System.ConsoleColor]$StartColor,
+          [System.ConsoleColor]$EndColor)
     if (-not $script:TrueColor) { return $Text }
     if ($Text.Length -eq 0) { return "" }
-
     $srgb = Get-RGBFromColor $StartColor
     $ergb = Get-RGBFromColor $EndColor
-
     $sb = [System.Text.StringBuilder]::new()
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $t = if ($Text.Length -le 1) { 0 } else { $i / ($Text.Length - 1) }
@@ -130,13 +124,10 @@ function Get-GradientString {
     return $sb.ToString()
 }
 
-# --- Unified writer (SAFE: parameter is ConsoleColor, not array) -------------
 function Write-RGB {
-    param(
-        [string]$Text = "",
-        [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan,
-        [switch]$NoNewline
-    )
+    param([string]$Text = "",
+          [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan,
+          [switch]$NoNewline)
     if ($script:TrueColor) {
         $rgb = Get-RGBFromColor $Color
         $esc = "`e[38;2;$($rgb[0]);$($rgb[1]);$($rgb[2])m$Text`e[0m"
@@ -147,12 +138,10 @@ function Write-RGB {
 }
 
 function Write-GradientLine {
-    param(
-        [string]$Text,
-        [System.ConsoleColor]$StartColor,
-        [System.ConsoleColor]$EndColor,
-        [string]$Indent = "  "
-    )
+    param([string]$Text,
+          [System.ConsoleColor]$StartColor,
+          [System.ConsoleColor]$EndColor,
+          [string]$Indent = "  ")
     if ($script:TrueColor) {
         Write-Host ($Indent + (Get-GradientString -Text $Text -StartColor $StartColor -EndColor $EndColor))
     } else {
@@ -160,7 +149,6 @@ function Write-GradientLine {
     }
 }
 
-# --- Structural primitives (FIXED — every row = ContentWidth) ---------------
 function Write-Rule {
     param([string]$Label = "", [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan)
     Refresh-TerminalSize
@@ -176,20 +164,17 @@ function Write-Rule {
         $line = "─" * $w
     }
     $leftMargin = Get-CenteredMargin -BoxWidth $w
-    Write-GradientLine -Text $line -StartColor $Color -EndColor $script:Color.ACCENT `
-                       -Indent (" " * $leftMargin)
+    Write-GradientLine -Text $line -StartColor $Color -EndColor $script:Color.ACCENT -Indent (" " * $leftMargin)
 }
 
 function Write-Panel {
-    param(
-        [string]$Title,
-        [string[]]$Body,
-        [System.ConsoleColor]$AccentColor = [System.ConsoleColor]::Cyan
-    )
+    param([string]$Title,
+          [string[]]$Body,
+          [System.ConsoleColor]$AccentColor = [System.ConsoleColor]::Cyan)
 
     Refresh-TerminalSize
-    $outerW = $script:ContentWidth          # total visible width of the box
-    $innerW = $outerW - 2                   # chars between ╭ … ╮
+    $outerW = $script:ContentWidth
+    $innerW = $outerW - 2
     $leftMargin = Get-CenteredMargin -BoxWidth $outerW
     $indent = " " * $leftMargin
 
@@ -233,34 +218,12 @@ function Write-StepBanner {
     Write-Host ""
 }
 
-# --- Semantic result chips (all SAFE — enum in, enum out) --------------------
-function Write-ResultOK {
-    param([string]$Msg)
-    Write-RGB "    ✓  " $script:Color.OK -NoNewline
-    Write-RGB $Msg     $script:Color.TITLE
-}
-function Write-ResultInfo {
-    param([string]$Msg)
-    Write-RGB "    ℹ  " $script:Color.INFO -NoNewline
-    Write-RGB $Msg     $script:Color.GRAY
-}
-function Write-ResultWarn {
-    param([string]$Msg)
-    Write-RGB "    ⚠  " $script:Color.WARN -NoNewline
-    Write-RGB $Msg     $script:Color.WARN
-}
-function Write-ResultSkip {
-    param([string]$Msg)
-    Write-RGB "    »  " $script:Color.WARN -NoNewline
-    Write-RGB $Msg     $script:Color.WARN
-}
-function Write-ResultFail {
-    param([string]$Msg)
-    Write-RGB "    ✗  " $script:Color.FAIL -NoNewline
-    Write-RGB $Msg     $script:Color.FAIL
-}
+function Write-ResultOK   { param([string]$Msg) Write-RGB "    ✓  " $script:Color.OK   -NoNewline; Write-RGB $Msg $script:Color.TITLE }
+function Write-ResultInfo { param([string]$Msg) Write-RGB "    ℹ  " $script:Color.INFO -NoNewline; Write-RGB $Msg $script:Color.GRAY }
+function Write-ResultWarn { param([string]$Msg) Write-RGB "    ⚠  " $script:Color.WARN -NoNewline; Write-RGB $Msg $script:Color.WARN }
+function Write-ResultSkip { param([string]$Msg) Write-RGB "    »  " $script:Color.WARN -NoNewline; Write-RGB $Msg $script:Color.WARN }
+function Write-ResultFail { param([string]$Msg) Write-RGB "    ✗  " $script:Color.FAIL -NoNewline; Write-RGB $Msg $script:Color.FAIL }
 
-# --- Cinematic splash (RGB used internally only, never to -ForegroundColor) --
 function Show-Splash {
     $logo = @(
         '███████╗██╗ ██████╗ ███╗   ███╗ █████╗ ',
@@ -271,19 +234,15 @@ function Show-Splash {
         '╚══════╝╚═╝ ╚═════╝ ╚═╝     ╚═╝╚═╝  ╚═╝'
     )
     $lineCount = $logo.Count
-
     Write-Host ""
     for ($i = 0; $i -lt $lineCount; $i++) {
         $t = $i / ($lineCount - 1)
-        $srgb = @(0, 220, 255)
-        $ergb = @(200, 100, 255)
+        $srgb = @(0, 220, 255); $ergb = @(200, 100, 255)
         $r = [int]($srgb[0] + ($ergb[0] - $srgb[0]) * $t)
         $g = [int]($srgb[1] + ($ergb[1] - $srgb[1]) * $t)
         $b = [int]($srgb[2] + ($ergb[2] - $srgb[2]) * $t)
-
         $pad = [Math]::Max(0, [int](($script:ActualTermWidth - $logo[$i].Length) / 2))
         $lineText = (" " * $pad) + $logo[$i]
-
         if ($script:TrueColor) {
             Write-Host "`e[38;2;${r};${g};${b}m$lineText`e[0m"
         } else {
@@ -293,16 +252,11 @@ function Show-Splash {
         Start-Sleep -Milliseconds 35
     }
     Write-Host ""
-
     $sub = "P E R F O R M A N C E S"
     $pad = [Math]::Max(0, [int](($script:ActualTermWidth - $sub.Length) / 2))
     Write-Host (" " * $pad) -NoNewline
-    foreach ($c in $sub.ToCharArray()) {
-        Write-Host $c -ForegroundColor White -NoNewline
-        Start-Sleep -Milliseconds 30
-    }
-    Write-Host ""
-    Write-Host ""
+    foreach ($c in $sub.ToCharArray()) { Write-Host $c -ForegroundColor White -NoNewline; Start-Sleep -Milliseconds 30 }
+    Write-Host ""; Write-Host ""
     $tag = "All-in-One Windows Optimization Suite"
     $pad = [Math]::Max(0, [int](($script:ActualTermWidth - $tag.Length) / 2))
     Write-Host ((" " * $pad) + $tag) -ForegroundColor DarkGray
@@ -311,8 +265,7 @@ function Show-Splash {
 }
 
 function Show-Environment {
-    $host_ = $env:COMPUTERNAME
-    if (-not $host_) { $host_ = $env:USERDOMAIN }
+    $host_ = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { $env:USERDOMAIN }
     $user = $env:USERNAME
     $psv  = $PSVersionTable.PSVersion.ToString()
     $term = if ($env:WT_SESSION) { 'Windows Terminal' }
@@ -329,9 +282,11 @@ function Show-Environment {
     Write-Host "·" -ForegroundColor DarkGray -NoNewline
     Write-Host " $term " -ForegroundColor Gray -NoNewline
     Write-Host "·" -ForegroundColor DarkGray -NoNewline
-    Write-Host " PowerShell $psv " -ForegroundColor Gray -NoNewline
+    Write-Host " PS $psv " -ForegroundColor Gray -NoNewline
     Write-Host "·" -ForegroundColor DarkGray -NoNewline
     Write-Host " $colorLabel " -ForegroundColor Gray -NoNewline
+    Write-Host "·" -ForegroundColor DarkGray -NoNewline
+    Write-Host " $($script:ActualTermWidth) cols " -ForegroundColor Gray -NoNewline
     Write-Host "─" -ForegroundColor DarkCyan
     Write-Host ""
 }
@@ -355,33 +310,21 @@ function Show-BootSequence {
     Write-Host ""
 }
 
-# -----------------------------------------------------------------------------
-# Progress helpers (logic unchanged)
-# -----------------------------------------------------------------------------
 function Write-OverallProgress {
     param([string]$Status, [int]$SubPercent = 0)
     $overall = [math]::Round((($script:CurrentStep - 1) + ($SubPercent / 100)) / $script:TotalSteps * 100)
     if ($overall -gt 100) { $overall = 100 }
     if ($overall -lt 0)   { $overall = 0 }
-    Write-Progress -Id 0 `
-        -Activity "SIGMA PERFORMANCES — All Optimizations" `
-        -Status   "Step $($script:CurrentStep)/$($script:TotalSteps): $Status" `
-        -PercentComplete $overall
+    Write-Progress -Id 0 -Activity "SIGMA PERFORMANCES — All Optimizations" `
+        -Status "Step $($script:CurrentStep)/$($script:TotalSteps): $Status" -PercentComplete $overall
 }
-
 function Write-SubProgress {
     param([string]$Activity, [string]$Status, [int]$PercentComplete)
     if ($PercentComplete -gt 100) { $PercentComplete = 100 }
     if ($PercentComplete -lt 0)   { $PercentComplete = 0 }
-    Write-Progress -Id 1 -ParentId 0 `
-        -Activity $Activity -Status $Status -PercentComplete $PercentComplete
+    Write-Progress -Id 1 -ParentId 0 -Activity $Activity -Status $Status -PercentComplete $PercentComplete
 }
-
-function Complete-SubProgress {
-    param([string]$Activity)
-    Write-Progress -Id 1 -ParentId 0 -Activity $Activity -Completed
-}
-
+function Complete-SubProgress { param([string]$Activity) Write-Progress -Id 1 -ParentId 0 -Activity $Activity -Completed }
 function Reset-AllProgress {
     Write-Progress -Id 1 -ParentId 0 -Activity " " -Completed
     Write-Progress -Id 0 -Activity " " -Completed
@@ -391,9 +334,12 @@ function Reset-AllProgress {
 # INTRO
 # =============================================================================
 Reset-AllProgress
-Clear-Host
+Clear-TerminalFull
 
 Show-Splash
+# Let the terminal settle in case the user resized during the splash
+Refresh-TerminalSize
+Start-Sleep -Milliseconds 120
 Show-Environment
 Show-BootSequence
 
@@ -433,14 +379,9 @@ function Remove-RegValue {
     try {
         if (Test-Path $Path) {
             $prop = Get-ItemProperty -Path $Path -Name $Name -ErrorAction SilentlyContinue
-            if ($null -ne $prop) {
-                Remove-ItemProperty -Path $Path -Name $Name -Force -ErrorAction Stop
-            }
+            if ($null -ne $prop) { Remove-ItemProperty -Path $Path -Name $Name -Force -ErrorAction Stop }
         }
-    }
-    catch {
-        Add-Content -Path $errorLog -Value "$Path\$Name : $($_.Exception.Message)"
-    }
+    } catch { Add-Content -Path $errorLog -Value "$Path\$Name : $($_.Exception.Message)" }
 }
 
 function Set-RegDword {
@@ -448,10 +389,7 @@ function Set-RegDword {
     try {
         if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
         New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-    }
-    catch {
-        Add-Content -Path $errorLog -Value "$Path\$Name : $($_.Exception.Message)"
-    }
+    } catch { Add-Content -Path $errorLog -Value "$Path\$Name : $($_.Exception.Message)" }
 }
 
 function Disable-DefenderProtection {
@@ -462,49 +400,34 @@ function Disable-DefenderProtection {
     $featuresKey    = "HKLM:\SOFTWARE\Microsoft\Windows Defender\Features"
 
     Write-SubProgress -Activity "Defender Disable" -Status "Creating Defender root DWORDs..." -PercentComplete 10
-    $rootValues = @(
-        "DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
-        "DisableSpecialRunningModes","DisableRoutinelyTackingAction","ServiceKeepAlive"
-    )
-    foreach ($v in $rootValues) { Set-RegDword -Path $defenderPolicy -Name $v -Value 1 }
-
+    foreach ($v in @("DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
+                     "DisableSpecialRunningModes","DisableRoutinelyTackingAction","ServiceKeepAlive")) {
+        Set-RegDword -Path $defenderPolicy -Name $v -Value 1
+    }
     Write-SubProgress -Activity "Defender Disable" -Status "Creating Real-Time Protection DWORDs..." -PercentComplete 25
     if (-not (Test-Path $rtpPolicy)) { New-Item -Path $rtpPolicy -Force | Out-Null }
-    $rtpValues = @(
-        "DisableBehaviorMonitoring","DisableOnAccesProtection",
-        "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable"
-    )
-    foreach ($v in $rtpValues) { Set-RegDword -Path $rtpPolicy -Name $v -Value 1 }
-
+    foreach ($v in @("DisableBehaviorMonitoring","DisableOnAccesProtection",
+                     "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable")) {
+        Set-RegDword -Path $rtpPolicy -Name $v -Value 1
+    }
     Write-SubProgress -Activity "Defender Disable" -Status "Creating Signature Updates DWORD..." -PercentComplete 35
     if (-not (Test-Path $sigPolicy)) { New-Item -Path $sigPolicy -Force | Out-Null }
     Set-RegDword -Path $sigPolicy -Name "ForceUpdateFromMU" -Value 1
-
     Write-SubProgress -Activity "Defender Disable" -Status "Creating Spynet DWORD..." -PercentComplete 45
     if (-not (Test-Path $spynetPolicy)) { New-Item -Path $spynetPolicy -Force | Out-Null }
     Set-RegDword -Path $spynetPolicy -Name "DisableBlockAtFirstSeen" -Value 1
-
     Write-SubProgress -Activity "Defender Disable" -Status "Turning off Tamper Protection..." -PercentComplete 60
     try {
         if (-not (Test-Path $featuresKey)) { New-Item -Path $featuresKey -Force | Out-Null }
-        New-ItemProperty -Path $featuresKey -Name "TamperProtection" `
-            -Value 4 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        New-ItemProperty -Path $featuresKey -Name "TamperProtection" -Value 4 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
         Set-RegDword -Path $defenderPolicy -Name "DisableTamperProtection" -Value 1
-    }
-    catch {
-        Add-Content -Path $errorLog -Value "TamperProtection(disable) : $($_.Exception.Message)"
-    }
-
+    } catch { Add-Content -Path $errorLog -Value "TamperProtection(disable) : $($_.Exception.Message)" }
     Write-SubProgress -Activity "Defender Disable" -Status "Stopping/disabling Defender services..." -PercentComplete 75
-    $services = @("WinDefend","WdNisSvc","Sense","SecurityHealthService","wscsvc")
-    foreach ($name in $services) {
+    foreach ($name in @("WinDefend","WdNisSvc","Sense","SecurityHealthService","wscsvc")) {
         try {
             Stop-Service -Name $name -Force -ErrorAction SilentlyContinue 2>> $errorLog
             Set-Service  -Name $name -StartupType Disabled -ErrorAction Stop 2>> $errorLog
-        }
-        catch {
-            Add-Content -Path $errorLog -Value "$name : $($_.Exception.Message)"
-        }
+        } catch { Add-Content -Path $errorLog -Value "$name : $($_.Exception.Message)" }
     }
 }
 
@@ -516,37 +439,29 @@ function Restore-DefenderProtection {
     $featuresKey    = "HKLM:\SOFTWARE\Microsoft\Windows Defender\Features"
 
     Write-SubProgress -Activity "Defender Restore" -Status "Deleting Defender root DWORDs..." -PercentComplete 10
-    $rootValues = @(
-        "DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
-        "DisableSpecialRunningModes","DisableRoutinelyTackingAction",
-        "ServiceKeepAlive","DisableTamperProtection"
-    )
-    foreach ($v in $rootValues) { Remove-RegValue -Path $defenderPolicy -Name $v }
-
+    foreach ($v in @("DisableAntiSpyware","DisableRealtimeMonitoring","DisableAntiVirus",
+                     "DisableSpecialRunningModes","DisableRoutinelyTackingAction",
+                     "ServiceKeepAlive","DisableTamperProtection")) {
+        Remove-RegValue -Path $defenderPolicy -Name $v
+    }
     Write-SubProgress -Activity "Defender Restore" -Status "Deleting Real-Time Protection DWORDs..." -PercentComplete 40
-    $rtpValues = @(
-        "DisableBehaviorMonitoring","DisableOnAccesProtection",
-        "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable"
-    )
-    foreach ($v in $rtpValues) { Remove-RegValue -Path $rtpPolicy -Name $v }
-
+    foreach ($v in @("DisableBehaviorMonitoring","DisableOnAccesProtection",
+                     "DisableRealtimeMonitoring","DisableScanOnRealtimeEnable")) {
+        Remove-RegValue -Path $rtpPolicy -Name $v
+    }
     Write-SubProgress -Activity "Defender Restore" -Status "Deleting Signature Updates DWORD..." -PercentComplete 60
     foreach ($v in @("ForceUpdateFromMU")) { Remove-RegValue -Path $sigPolicy -Name $v }
-
     Write-SubProgress -Activity "Defender Restore" -Status "Deleting Spynet DWORD..." -PercentComplete 75
     foreach ($v in @("DisableBlockAtFirstSeen")) { Remove-RegValue -Path $spynetPolicy -Name $v }
-
     Write-SubProgress -Activity "Defender Restore" -Status "Deleting TamperProtection DWORD..." -PercentComplete 90
     Remove-RegValue -Path $featuresKey -Name "TamperProtection"
 }
 
 Reset-AllProgress
 
-# ── CHOOSE ACTION menu — re-renders on every input attempt so a mid-menu
-#    resize (e.g. toggle fullscreen) is corrected as soon as the user types
-#    anything, and the final rendered panel is always correctly sized.
 while ($true) {
-    Clear-Host
+    Clear-TerminalFull
+    Refresh-TerminalSize
     Write-StepBanner -Step 1 -Total 5 -Title "Windows Defender"
 
     Write-Panel -Title "CHOOSE ACTION" -Body @(
@@ -559,56 +474,35 @@ while ($true) {
 
     $defChoice = (Read-Host "    » Enter 1, 2 or 3").Trim()
     if ($defChoice -in @("1","2","3")) { break }
-
     Write-Host ""
     Write-ResultWarn "Invalid choice — try 1, 2 or 3."
     Start-Sleep -Seconds 1
 }
 
 switch ($defChoice) {
-
     "1" {
         Write-Host ""
         Write-RGB "    ⚠  Disabling Defender removes real-time protection." $script:Color.FAIL
         $verify = Read-Host "    » Type 'YES' to confirm DISABLE"
-        if ($verify -eq "YES") {
-            Disable-DefenderProtection
-            Write-ResultOK "Windows Defender — DISABLED"
-        } else {
-            Write-ResultSkip "Defender disable — no confirmation provided"
-        }
+        if ($verify -eq "YES") { Disable-DefenderProtection; Write-ResultOK "Windows Defender — DISABLED" }
+        else { Write-ResultSkip "Defender disable — no confirmation provided" }
     }
-
-    "2" {
-        Write-Host ""
-        Write-ResultInfo "Removing Defender DWORD values..."
-        Restore-DefenderProtection
-        Write-ResultOK "Windows Defender — RESTORED"
-    }
-
-    "3" {
-        Write-ResultSkip "Windows Defender — skipped"
-    }
-
-    default {
-        Write-ResultSkip "Invalid choice — Defender step skipped"
-    }
+    "2" { Write-Host ""; Write-ResultInfo "Removing Defender DWORD values..."; Restore-DefenderProtection; Write-ResultOK "Windows Defender — RESTORED" }
+    "3" { Write-ResultSkip "Windows Defender — skipped" }
+    default { Write-ResultSkip "Invalid choice — Defender step skipped" }
 }
 
 if (Test-Path $errorLog) {
     $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
-    } else {
-        Remove-Item $errorLog -Force
-    }
+    if ($errorCount -gt 0) { Write-ResultWarn "$errorCount error(s) logged — see $errorLog" }
+    else { Remove-Item $errorLog -Force }
 }
 
 Complete-SubProgress -Activity "Windows Defender"
 Write-OverallProgress -Status "Windows Defender step complete" -SubPercent 100
 
 # =============================================================================
-# STEP 2 — REMOVE UNKNOWN + GHOST DEVICES
+# STEP 2 — DEVICE CLEANUP
 # =============================================================================
 $script:CurrentStep = 2
 Write-OverallProgress -Status "Device Cleanup" -SubPercent 0
@@ -619,14 +513,12 @@ if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
 
 Write-SubProgress -Activity "Device Cleanup" -Status "Searching for 'Unknown' status devices..." -PercentComplete 5
 $unknownDevices = @(Get-PnpDevice | Where-Object { $_.Status -eq 'Unknown' })
-
 if ($unknownDevices.Count -eq 0) {
     Write-SubProgress -Activity "Device Cleanup" -Status "No unknown devices found." -PercentComplete 25
 } else {
     $i = 0; $n = $unknownDevices.Count
     foreach ($dev in $unknownDevices) {
-        $i++
-        $pct = 5 + [math]::Round($i / $n * 20)
+        $i++; $pct = 5 + [math]::Round($i / $n * 20)
         Write-SubProgress -Activity "Device Cleanup" -Status "Removing unknown: $($dev.FriendlyName) ($i/$n)" -PercentComplete $pct
         pnputil /remove-device $dev.InstanceId 2>> $errorLog | Out-Null
     }
@@ -634,31 +526,23 @@ if ($unknownDevices.Count -eq 0) {
 
 Write-SubProgress -Activity "Device Cleanup" -Status "Searching for non-present 'ghost' devices..." -PercentComplete 30
 $ghostDevices = @(Get-PnpDevice | Where-Object { $_.Present -eq $false })
-
 if ($ghostDevices.Count -eq 0) {
     Write-SubProgress -Activity "Device Cleanup" -Status "No ghost devices found." -PercentComplete 75
 } else {
     Reset-AllProgress
     $ghostBody = @()
-    foreach ($dev in $ghostDevices) {
-        $ghostBody += "  • $($dev.FriendlyName)  (Status: $($dev.Status))"
-    }
+    foreach ($dev in $ghostDevices) { $ghostBody += "  • $($dev.FriendlyName)  (Status: $($dev.Status))" }
     Write-Panel -Title "GHOST DEVICES FOUND" -Body $ghostBody -AccentColor $script:Color.WARN
-
     Write-RGB "    ⚠  Removing ghost devices can break old configurations." $script:Color.FAIL
     $ghostConfirm = Read-Host "    » Proceed with ghost device removal? (Type 'YES' to confirm)"
-
     if ($ghostConfirm -eq "YES") {
         $i = 0; $n = $ghostDevices.Count
         foreach ($dev in $ghostDevices) {
-            $i++
-            $pct = 30 + [math]::Round($i / $n * 45)
+            $i++; $pct = 30 + [math]::Round($i / $n * 45)
             Write-SubProgress -Activity "Device Cleanup" -Status "Removing ghost: $($dev.FriendlyName) ($i/$n)" -PercentComplete $pct
             pnputil /remove-device $dev.InstanceId 2>> $errorLog | Out-Null
         }
-    } else {
-        Write-ResultSkip "Ghost device removal skipped"
-    }
+    } else { Write-ResultSkip "Ghost device removal skipped" }
 }
 
 Write-SubProgress -Activity "Device Cleanup" -Status "Rescanning for hardware changes..." -PercentComplete 95
@@ -666,11 +550,8 @@ pnputil /scan-devices 2>> $errorLog | Out-Null
 
 if (Test-Path $errorLog) {
     $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
-    } else {
-        Remove-Item $errorLog -Force
-    }
+    if ($errorCount -gt 0) { Write-ResultWarn "$errorCount error(s) logged — see $errorLog" }
+    else { Remove-Item $errorLog -Force }
 }
 
 Complete-SubProgress -Activity "Device Cleanup"
@@ -678,7 +559,7 @@ Write-OverallProgress -Status "Device Cleanup complete" -SubPercent 100
 Write-ResultOK "Device Cleanup"
 
 # =============================================================================
-# STEP 3 — TELEMETRY & TRACKING REMOVAL
+# STEP 3 — TELEMETRY
 # =============================================================================
 $script:CurrentStep = 3
 Write-OverallProgress -Status "Telemetry & Tracking Removal" -SubPercent 0
@@ -688,39 +569,33 @@ $errorLog = "$env:TEMP\sigma_privacy_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
 
 Write-SubProgress -Activity "Telemetry Removal" -Status "Removing Telemetry Registry keys..." -PercentComplete 5
-$telemetryRegPaths = @(
+foreach ($path in @(
     "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
     "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection",
-    "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Policies\DataCollection"
-)
-foreach ($path in $telemetryRegPaths) {
+    "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Policies\DataCollection")) {
     New-Item -Path $path -Force -ErrorAction SilentlyContinue | Out-Null
     New-ItemProperty -Path $path -Name "AllowTelemetry" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 }
-
 New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\PolicyManager\default\WiFi\AllowWiFiHotSpotReporting" -Name "value" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config" -Name "AutoConnectAllowedOEM" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy" -Name "TailoredExperiencesWithDiagnosticDataEnabled" -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Telemetry Services..." -PercentComplete 30
-$telemetryServices = @("DiagTrack", "dmwappushservice")
-foreach ($service in $telemetryServices) {
+foreach ($service in @("DiagTrack", "dmwappushservice")) {
     Stop-Service $service -ErrorAction SilentlyContinue 2>> $errorLog
     Set-Service  $service -StartupType Disabled -ErrorAction SilentlyContinue 2>> $errorLog
 }
 
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Telemetry Scheduled Tasks..." -PercentComplete 50
-$telemetryTasks = @(
+foreach ($task in @(
     "\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
     "\Microsoft\Windows\Application Experience\ProgramDataUpdater",
     "\Microsoft\Windows\Application Experience\StartupAppTask",
     "\Microsoft\Windows\Customer Experience Improvement Program\Consolidator",
     "\Microsoft\Windows\Customer Experience Improvement Program\BthSQM",
     "\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip",
-    "\Microsoft\Windows\Windows Error Reporting\QueueReporting"
-)
-foreach ($task in $telemetryTasks) {
+    "\Microsoft\Windows\Windows Error Reporting\QueueReporting")) {
     Disable-ScheduledTask -TaskPath (Split-Path $task -Parent) -TaskName (Split-Path $task -Leaf) -ErrorAction SilentlyContinue 2>> $errorLog | Out-Null
 }
 
@@ -731,7 +606,6 @@ New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -N
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Windows Error Reporting..." -PercentComplete 85
 New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -Name "Disabled" -Value 1 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
-
 Set-Service  "WerSvc" -StartupType Disabled -ErrorAction SilentlyContinue 2>> $errorLog
 Stop-Service "WerSvc" -ErrorAction SilentlyContinue 2>> $errorLog
 
@@ -740,19 +614,15 @@ wevtutil set-log "Microsoft-Windows-TaskScheduler/Operational" /enabled:false 2>
 
 if (Test-Path $errorLog) {
     $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
-    } else {
-        Remove-Item $errorLog -Force
-    }
+    if ($errorCount -gt 0) { Write-ResultWarn "$errorCount error(s) logged — see $errorLog" }
+    else { Remove-Item $errorLog -Force }
 }
-
 Complete-SubProgress -Activity "Telemetry Removal"
 Write-OverallProgress -Status "Telemetry Removal complete" -SubPercent 100
 Write-ResultOK "Telemetry & Tracking Removal"
 
 # =============================================================================
-# STEP 4 — POWERCfg REGISTRY ONLY
+# STEP 4 — POWERCfg REGISTRY
 # =============================================================================
 $script:CurrentStep = 4
 Write-OverallProgress -Status "PowerCfg Registry" -SubPercent 0
@@ -766,51 +636,36 @@ function Set-RegistryValue {
     try {
         if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
         New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
-    }
-    catch {
-        Add-Content -Path $errorLog -Value $_.Exception.Message
-    }
+    } catch { Add-Content -Path $errorLog -Value $_.Exception.Message }
 }
 
 $regPath    = 'HKCU:\Control Panel\PowerCfg'
 $globalPath = 'HKCU:\Control Panel\PowerCfg\GlobalPowerPolicy'
-
 $policiesHex = @'
 01,00,00,00,02,00,00,00,01,00,00,00,00,00,00,00,02,00,00,00,00,
 00,00,00,00,00,00,00,00,00,00,00,2c,01,00,00,32,32,03,03,04,00,00,00,04,00,
 00,00,00,00,00,00,00,00,00,84,03,00,00,2c,01,00,00,00,00,00,00,84,03,00,
 00,00,01,64,64,64,64,00,00
 '@
-
-$policiesBytes = [byte[]](
-    $policiesHex -split ',' | ForEach-Object { [Convert]::ToByte($_.Trim(), 16) }
-)
-
-if ($policiesBytes.Count -ne 80) {
-    Add-Content -Path $errorLog -Value "Policies hex parsed to $($policiesBytes.Count) bytes; expected 80."
-}
+$policiesBytes = [byte[]]($policiesHex -split ',' | ForEach-Object { [Convert]::ToByte($_.Trim(), 16) })
+if ($policiesBytes.Count -ne 80) { Add-Content -Path $errorLog -Value "Policies hex parsed to $($policiesBytes.Count) bytes; expected 80." }
 
 Write-SubProgress -Activity "PowerCfg Registry" -Status "Writing CurrentPowerPolicy = '4'..." -PercentComplete 30
 Set-RegistryValue -Path $regPath -Name 'CurrentPowerPolicy' -Value '4' -Type String
-
 Write-SubProgress -Activity "PowerCfg Registry" -Status "Writing GlobalPowerPolicy 'Policies' hex..." -PercentComplete 70
 Set-RegistryValue -Path $globalPath -Name 'Policies' -Value $policiesBytes -Type Binary
 
 if (Test-Path $errorLog) {
     $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
-    } else {
-        Remove-Item $errorLog -Force
-    }
+    if ($errorCount -gt 0) { Write-ResultWarn "$errorCount error(s) logged — see $errorLog" }
+    else { Remove-Item $errorLog -Force }
 }
-
 Complete-SubProgress -Activity "PowerCfg Registry"
 Write-OverallProgress -Status "PowerCfg Registry complete" -SubPercent 100
 Write-ResultOK "PowerCfg Registry"
 
 # =============================================================================
-# STEP 5 — CPU OPTIMIZATION (AC / DC)
+# STEP 5 — CPU OPTIMIZATION
 # =============================================================================
 $script:CurrentStep = 5
 Write-OverallProgress -Status "CPU Optimization" -SubPercent 0
@@ -844,10 +699,7 @@ $cpuSettings = @{
     "PERFAUTONOMOUSFREQUENCY" = 0
 }
 
-$cpuKeys  = @($cpuSettings.Keys)
-$cpuTotal = $cpuKeys.Count
-$cpuIndex = 0
-
+$cpuKeys = @($cpuSettings.Keys); $cpuTotal = $cpuKeys.Count; $cpuIndex = 0
 foreach ($key in $cpuKeys) {
     $cpuIndex++
     $pct = 5 + [math]::Round($cpuIndex / $cpuTotal * 93)
@@ -865,19 +717,15 @@ powercfg -setactive SCHEME_CURRENT 2>> $errorLog
 
 if (Test-Path $errorLog) {
     $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
-    if ($errorCount -gt 0) {
-        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
-    } else {
-        Remove-Item $errorLog -Force
-    }
+    if ($errorCount -gt 0) { Write-ResultWarn "$errorCount error(s) logged — see $errorLog" }
+    else { Remove-Item $errorLog -Force }
 }
-
 Complete-SubProgress -Activity "CPU Optimization"
 Write-OverallProgress -Status "CPU Optimization complete" -SubPercent 100
 Write-ResultOK "CPU Optimization"
 
 # =============================================================================
-# FINAL SUMMARY (FIXED — every row is exactly ContentWidth, centered)
+# FINAL SUMMARY
 # =============================================================================
 Reset-AllProgress
 Start-Sleep -Milliseconds 200
@@ -893,20 +741,16 @@ $elapsed = $script:ScriptEnd - $script:ScriptStart
 $elapsedStr = '{0:hh\:mm\:ss}' -f $elapsed
 if ($elapsed.TotalHours -lt 1) { $elapsedStr = '{0:mm\:ss}' -f $elapsed }
 
-# ── top border ───────────────────────────────────────────────────────────────
 $topBar = "╔" + ("═" * $innerW) + "╗"
 Write-GradientLine -Text $topBar -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
-
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── title ────────────────────────────────────────────────────────────────────
 $titleTxt = "SIGMA PERFORMANCES"
 $padT = [Math]::Max(0, [Math]::Floor(($innerW - $titleTxt.Length) / 2))
 Write-Host ($indent + "║" + (" " * $padT)) -NoNewline -ForegroundColor DarkCyan
 Write-RGB $titleTxt $script:Color.TITLE -NoNewline
 Write-Host ((" " * ($innerW - $padT - $titleTxt.Length)) + "║") -ForegroundColor DarkCyan
 
-# ── subtitle ─────────────────────────────────────────────────────────────────
 $subTxt = "All tasks complete"
 $padS = [Math]::Max(0, [Math]::Floor(($innerW - $subTxt.Length) / 2))
 Write-Host ($indent + "║" + (" " * $padS)) -NoNewline -ForegroundColor DarkCyan
@@ -914,19 +758,15 @@ Write-RGB $subTxt $script:Color.GRAY -NoNewline
 Write-Host ((" " * ($innerW - $padS - $subTxt.Length)) + "║") -ForegroundColor DarkCyan
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
-
-# ── divider ──────────────────────────────────────────────────────────────────
 $sep = "╠" + ("═" * $innerW) + "╣"
 Write-GradientLine -Text $sep -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── result rows ──────────────────────────────────────────────────────────────
 function Write-SummaryRow {
     param([string]$Number, [string]$Name, [string]$Status, [int]$Width)
     $dotsLen = $Width - 19 - $Name.Length
     if ($dotsLen -lt 3) { $dotsLen = 3 }
     $dots = "·" * $dotsLen
-
     Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
     Write-RGB $Number $script:Color.INFO -NoNewline
     Write-Host "  $Name  " -NoNewline -ForegroundColor Gray
@@ -945,35 +785,25 @@ Write-SummaryRow -Number "04" -Name "PowerCfg Registry"    -Status "OK" -Width $
 Write-SummaryRow -Number "05" -Name "CPU Optimization"     -Status "OK" -Width $innerW
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
-
-# ── divider ──────────────────────────────────────────────────────────────────
 $sep2 = "╠" + ("═" * $innerW) + "╣"
 Write-GradientLine -Text $sep2 -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── elapsed ──────────────────────────────────────────────────────────────────
-$rowLabel1 = "Elapsed"
 $rowValue1 = $elapsedStr
 Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
-Write-Host $rowLabel1.PadRight(20) -NoNewline -ForegroundColor Gray
+Write-Host "Elapsed".PadRight(20) -NoNewline -ForegroundColor Gray
 Write-RGB $rowValue1 $script:Color.TITLE -NoNewline
-$padR1 = $innerW - 23 - $rowValue1.Length
-if ($padR1 -lt 0) { $padR1 = 0 }
+$padR1 = [Math]::Max(0, $innerW - 23 - $rowValue1.Length)
 Write-Host ((" " * $padR1) + " ║") -ForegroundColor DarkCyan
 
-# ── reboot ───────────────────────────────────────────────────────────────────
-$rowLabel2 = "Reboot"
 $rowValue2 = "REQUIRED"
 Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
-Write-Host $rowLabel2.PadRight(20) -NoNewline -ForegroundColor Gray
+Write-Host "Reboot".PadRight(20) -NoNewline -ForegroundColor Gray
 Write-RGB $rowValue2 $script:Color.WARN -NoNewline
-$padR2 = $innerW - 23 - $rowValue2.Length
-if ($padR2 -lt 0) { $padR2 = 0 }
+$padR2 = [Math]::Max(0, $innerW - 23 - $rowValue2.Length)
 Write-Host ((" " * $padR2) + " ║") -ForegroundColor DarkCyan
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
-
-# ── bottom border ────────────────────────────────────────────────────────────
 $botBar = "╚" + ("═" * $innerW) + "╝"
 Write-GradientLine -Text $botBar -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 Write-Host ""
@@ -982,14 +812,8 @@ Write-RGB "    I hope you created a restore point." $script:Color.ACCENT
 Write-RGB "    Have a good day."                    $script:Color.INFO
 Write-Host ""
 
-# =============================================================================
-# REBOOT PROMPT
-# =============================================================================
 Write-Rule -Label "REBOOT" -Color $script:Color.ACCENT
 $rebootChoice = Read-Host "    » Press 'R' to reboot now, or 'Q' to quit"
 
-if ($rebootChoice -eq "R" -or $rebootChoice -eq "r") {
-    shutdown /r /f /t 0
-} else {
-    exit 0
-}
+if ($rebootChoice -eq "R" -or $rebootChoice -eq "r") { shutdown /r /f /t 0 }
+else { exit 0 }
