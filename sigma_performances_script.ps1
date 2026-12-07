@@ -49,6 +49,26 @@ $script:Colors = @{
     Dim    = @(75,  75,  95)
 }
 
+# --- RGB -> ConsoleColor fallback mapper ------------------------------------
+function ConvertTo-ConsoleColor {
+    param([int[]]$RGB)
+    if (-not $RGB -or $RGB.Count -lt 3) { return 'Cyan' }
+    $r = $RGB[0]; $g = $RGB[1]; $b = $RGB[2]
+    $max = [Math]::Max($r, [Math]::Max($g, $b))
+    $min = [Math]::Min($r, [Math]::Min($g, $b))
+    $lum = ($max + $min) / 2
+
+    if ($min -gt 210)                                        { return 'White' }
+    if ($lum -lt 85)                                         { return 'DarkGray' }
+    if ($r -gt 200 -and $g -gt 150 -and $b -lt 130)          { return 'Yellow' }
+    if ($r -gt 200 -and $g -lt 130 -and $b -lt 130)          { return 'Red' }
+    if ($g -gt 180 -and $g -ge $r -and $g -ge $b)            { return 'Green' }
+    if ($r -gt 130 -and $b -gt 180 -and $g -lt 140)          { return 'Magenta' }
+    if ($g -gt 180 -and $b -gt 180 -and $r -lt 120)          { return 'Cyan' }
+    if ($b -gt 180 -and $b -ge $r -and $b -ge $g)            { return 'Blue' }
+    return 'Gray'
+}
+
 # --- Core ANSI helpers -------------------------------------------------------
 function Get-GradientString {
     param(
@@ -86,6 +106,9 @@ function Get-GradientString {
     return $sb.ToString()
 }
 
+# ---------------------------------------------------------------
+# FIXED: fallback now maps RGB to a real ConsoleColor enum.
+# ---------------------------------------------------------------
 function Write-RGB {
     param(
         [string]$Text = "",
@@ -95,12 +118,10 @@ function Write-RGB {
     if ($script:TrueColor -and $RGB) {
         $esc = "`e[38;2;$($RGB[0]);$($RGB[1]);$($RGB[2])m$Text`e[0m"
         Write-Host $esc -NoNewline:$NoNewline
-    } elseif ($RGB -and $RGB[1] -ge $RGB[0] -and $RGB[1] -ge $RGB[2]) {
-        Write-Host $Text -ForegroundColor Green -NoNewline:$NoNewline
-    } elseif ($RGB -and $RGB[0] -ge 200 -and $RGB[2] -ge 150) {
-        Write-Host $Text -ForegroundColor Magenta -NoNewline:$NoNewline
     } else {
-        Write-Host $Text -ForegroundColor Cyan -NoNewline:$NoNewline
+        $cc = 'Cyan'
+        if ($RGB) { $cc = ConvertTo-ConsoleColor $RGB }
+        Write-Host $Text -ForegroundColor $cc -NoNewline:$NoNewline
     }
 }
 
@@ -176,30 +197,32 @@ function Write-StepBanner {
 }
 
 # --- Semantic result chips ---------------------------------------------------
+# FIXED: all four now route the trailing message through Write-RGB instead
+# of Write-Host -ForegroundColor with an RGB array.
 function Write-ResultOK {
     param([string]$Msg)
     Write-RGB "    ✓  " $script:Colors.Green -NoNewline
-    Write-Host $Msg -ForegroundColor White
+    Write-RGB $Msg $script:Colors.White
 }
 function Write-ResultInfo {
     param([string]$Msg)
     Write-RGB "    ℹ  " $script:Colors.Cyan -NoNewline
-    Write-Host $Msg -ForegroundColor Gray
+    Write-RGB $Msg $script:Colors.Gray
 }
 function Write-ResultWarn {
     param([string]$Msg)
     Write-RGB "    ⚠  " $script:Colors.Yellow -NoNewline
-    Write-Host $Msg -ForegroundColor $script:Colors.Yellow
+    Write-RGB $Msg $script:Colors.Yellow
 }
 function Write-ResultSkip {
     param([string]$Msg)
     Write-RGB "    »  " $script:Colors.Yellow -NoNewline
-    Write-Host $Msg -ForegroundColor $script:Colors.Yellow
+    Write-RGB $Msg $script:Colors.Yellow
 }
 function Write-ResultFail {
     param([string]$Msg)
     Write-RGB "    ✗  " $script:Colors.Red -NoNewline
-    Write-Host $Msg -ForegroundColor $script:Colors.Red
+    Write-RGB $Msg $script:Colors.Red
 }
 
 # --- Cinematic splash --------------------------------------------------------
@@ -259,7 +282,6 @@ function Show-Environment {
     $host_ = $env:COMPUTERNAME
     if (-not $host_) { $host_ = $env:USERDOMAIN }
     $user = $env:USERNAME
-    $os = [System.Environment]::OSVersion.VersionString
     $psv = $PSVersionTable.PSVersion.ToString()
     $term = if ($env:WT_SESSION) { 'Windows Terminal' }
             elseif ($env:TERM_PROGRAM) { $env:TERM_PROGRAM }
@@ -659,7 +681,7 @@ $telemetryTasks = @(
     "\Microsoft\Windows\Windows Error Reporting\QueueReporting"
 )
 foreach ($task in $telemetryTasks) {
-    Disable-ScheduledTask -TaskPath (Split-Path $task -Parent) -TaskName (Split-Path $task -Leaf) -ErrorAction SilentlyContinue 2>> $errorLog
+    Disable-ScheduledTask -TaskPath (Split-Path $task -Parent) -TaskName (Split-Path $task -Leaf) -ErrorAction SilentlyContinue 2>> $errorLog | Out-Null
 }
 
 Write-SubProgress -Activity "Telemetry Removal" -Status "Disabling Background App Tasks (global)..." -PercentComplete 70
@@ -851,7 +873,7 @@ $sep = "╠" + ("═" * $innerW) + "╣"
 Write-GradientLine -Text $sep -Start $script:Colors.Green -End $script:Colors.Cyan
 Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# Rows
+# --- Summary rows (FIXED: routes status column through Write-RGB) ------------
 function Write-SummaryRow {
     param([string]$Number, [string]$Name, [string]$Status, [int]$Width)
     $dotsLen = $Width - 19 - $Name.Length
@@ -865,7 +887,7 @@ function Write-SummaryRow {
     Write-Host "  " -NoNewline
     Write-RGB "✓" $script:Colors.Green -NoNewline
     Write-Host " " -NoNewline
-    Write-Host $Status.PadRight(6) -NoNewline -ForegroundColor $script:Colors.Green[1]
+    Write-RGB $Status.PadRight(6) $script:Colors.Green -NoNewline
     Write-Host " ║" -ForegroundColor DarkCyan
 }
 
