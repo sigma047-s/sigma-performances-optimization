@@ -1,15 +1,25 @@
 #Requires -RunAsAdministrator
 
 # =============================================================================
-# SIGMA PERFORMANCES - ENGINEERED PROGRESS EDITION
+# SIGMA PERFORMANCES - LOGICAL PROGRESS UI
+#
+#   Header (pinned, 3 lines):  overall bar + % + elapsed/ETA + step name
+#   Log (append, never cleared): one event per line, printed below header
+#
+#   Invariants:
+#     - Header is redrawn in place at a fixed row.
+#     - Log writes always happen below the header.
+#     - Clear-Host is never called after init.
+#     - Header height never changes.
+#     - Progress % only moves forward (never regresses).
 # =============================================================================
 
 $ErrorActionPreference = 'Continue'
-$ProgressPreference    = 'SilentlyContinue'   # kill PowerShell's own progress bar
+$ProgressPreference    = 'SilentlyContinue'
 
-# ---------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
 # CONSOLE CAPABILITY
-# ---------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
 $script:Interactive = $true
 try {
     if ([Console]::IsOutputRedirected) { $script:Interactive = $false }
@@ -27,248 +37,151 @@ try {
 
 if ($script:Unicode) {
     $G = @{
-        FillLead  = '█'
-        Fill      = '▓'
-        FillSoft  = '▒'
-        Empty     = '░'
-        Spinner   = @('⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏')
-        Tick      = '✔'
-        Cross     = '✖'
-        Line      = '─'
-        ThickLine = '━'
-        Dot       = '·'
-        Arrow     = '›'
-        BarL      = '['
-        BarR      = ']'
+        Fill   = '█'
+        Empty  = '░'
+        Spinner= @('⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏')
+        Tick   = '✔'
+        Cross  = '✖'
+        Arrow  = '▸'
+        Bullet = '·'
+        Line   = '─'
+        Heavy  = '═'
     }
 } else {
     $G = @{
-        FillLead  = '#'
-        Fill      = '#'
-        FillSoft  = '+'
-        Empty     = '-'
-        Spinner   = @('|','/','-','\')
-        Tick      = '+'
-        Cross     = 'x'
-        Line      = '-'
-        ThickLine = '='
-        Dot       = '.'
-        Arrow     = '>'
-        BarL      = '['
-        BarR      = ']'
+        Fill   = '#'
+        Empty  = '-'
+        Spinner= @('|','/','-','\')
+        Tick   = '+'
+        Cross  = 'x'
+        Arrow  = '>'
+        Bullet = '.'
+        Line   = '-'
+        Heavy  = '='
     }
 }
 
-# ---------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
 # GLOBAL STATE
-# ---------------------------------------------------------------------------
-$script:Steps       = @()
-$script:StepIndex   = 0
-$script:TotalSteps  = 0
-$script:StepStart   = Get-Date
-$script:GlobalStart = Get-Date
-$script:SubPercent  = 0
-$script:SubStatus   = ''
-$script:SubCount    = 0
-$script:SubTotal    = 0
-$script:SpinIdx     = 0
-$script:LastDraw    = [datetime]::MinValue
-$script:LogY        = 0
-$script:LayoutTop   = 0
-$script:LayoutLines = 0
-$script:ErrorLog    = $null
+# -----------------------------------------------------------------------------
+$script:HeaderRows   = 3                    # fixed, never changes
+$script:HeaderTop    = 0                    # cursor row of header line 0
+$script:LogRow       = 0                    # next row to append log to
+$script:TotalSteps   = 0
+$script:StepIndex    = 0
+$script:StepName     = ''
+$script:StepStart    = Get-Date
+$script:GlobalStart  = Get-Date
+$script:SubPercent   = 0                    # 0..100 progress within current step
+$script:LastDraw     = [datetime]::MinValue
+$script:SpinIdx      = 0
+$script:ErrorLog     = $null
+$script:Failed       = $false
 
-# ---------------------------------------------------------------------------
-# LOW-LEVEL HELPERS
-# ---------------------------------------------------------------------------
-function Get-TermWidth {
+# -----------------------------------------------------------------------------
+# LOW-LEVEL
+# -----------------------------------------------------------------------------
+function Get-Width {
     $w = 80
     try { $w = [Console]::WindowWidth } catch {}
-    if ($w -lt 50)  { $w = 50 }
+    if ($w -lt 60)  { $w = 60 }
     if ($w -gt 200) { $w = 200 }
     return $w
 }
 
-function Format-Duration {
+function Format-Dur {
     param([timespan]$T)
-    if ($T.TotalHours   -ge 1) { '{0}h {1:00}m {2:00}s' -f [int]$T.TotalHours, $T.Minutes, $T.Seconds }
-    elseif ($T.TotalMinutes -ge 1) { '{0}m {1:00}s'     -f [int]$T.TotalMinutes, $T.Seconds }
-    else                       { '{0:0.0}s'             -f $T.TotalSeconds }
+    if ($T.TotalHours   -ge 1)     { '{0}h {1:00}m'  -f [int]$T.TotalHours, $T.Minutes }
+    elseif ($T.TotalMinutes -ge 1) { '{0}m {1:00}s'  -f [int]$T.TotalMinutes, $T.Seconds }
+    else                           { '{0:0.0}s'      -f $T.TotalSeconds }
 }
 
-function Format-Rate {
-    param([double]$PerSec)
-    if ($PerSec -le 0)    { return '--' }
-    if ($PerSec -ge 10)   { return ('{0:0}'   -f $PerSec) }
-    if ($PerSec -ge 1)    { return ('{0:0.0}' -f $PerSec) }
-    return ('{0:0.00}' -f $PerSec)
+function Pad-OrClip {
+    param([string]$Text, [int]$Width)
+    if ($Text.Length -gt $Width) { return $Text.Substring(0, $Width) }
+    return $Text + (' ' * ($Width - $Text.Length))
 }
 
-# ---------------------------------------------------------------------------
-# BAR RENDERERS
-# ---------------------------------------------------------------------------
-function New-ProgressBar {
-    param(
-        [int]$Width,
-        [int]$Percent
-    )
-    if ($Percent -gt 100) { $Percent = 100 }
-    if ($Percent -lt 0)   { $Percent = 0 }
-
-    $inner = $Width - 2 - 2       # [ ... ] plus 1 pad each side
-    if ($inner -lt 10) { $inner = 10 }
-
-    $filled = [math]::Round($inner * $Percent / 100.0)
-    if ($filled -gt $inner) { $filled = $inner }
-
-    # Gradient fill: last filled char = lead, up to 3 before = fade
-    $fill = ''
-    for ($i = 0; $i -lt $filled; $i++) {
-        $dist = $filled - 1 - $i
-        if ($dist -eq 0)     { $fill += $G.FillLead }
-        elseif ($dist -le 2) { $fill += $G.Fill }
-        elseif ($dist -le 5) { $fill += $G.FillSoft }
-        else                 { $fill += $G.Fill }
-    }
-    $empty = $G.Empty * ($inner - $filled)
-
-    return @{
-        Text  = ('{0} {1}{2} {3}' -f $G.BarL, $fill, $empty, $G.BarR)
-        Inner = $inner
-        Filled = $filled
-    }
+# -----------------------------------------------------------------------------
+# HEADER (pinned, 3 lines, redrawn in place)
+# -----------------------------------------------------------------------------
+function Compute-Overall {
+    if ($script:TotalSteps -le 0) { return 0 }
+    $completed = [math]::Max(0, $script:StepIndex - 1)
+    $pct = (($completed + ($script:SubPercent / 100.0)) / $script:TotalSteps) * 100
+    $pct = [math]::Round($pct)
+    if ($pct -gt 100) { $pct = 100 }
+    if ($pct -lt 0)   { $pct = 0 }
+    return $pct
 }
 
-function New-Spinner {
-    $s = $G.Spinner[$script:SpinIdx++ % $G.Spinner.Count]
-    return $s
-}
-
-# ---------------------------------------------------------------------------
-# LAYOUT
-# ---------------------------------------------------------------------------
-function Initialize-Layout {
+function Draw-Header {
     if (-not $script:Interactive) { return }
-    Clear-Host
-    $script:LayoutTop = [Console]::CursorTop
-    # Reserve the pinned header block (built dynamically below)
-    $script:LayoutLines = 0
-    $script:LogY = [Console]::CursorTop
-}
 
-function Get-HeaderLines {
-    $width = Get-TermWidth
-    $barW  = [math]::Max(20, $width - 6)
-    $overall = 0
-    if ($script:TotalSteps -gt 0) {
-        $base = [math]::Max(0, $script:StepIndex - 1)
-        $overall = [math]::Round((($base + ($script:SubPercent / 100.0)) / $script:TotalSteps) * 100)
-    }
-    $overall = [math]::Max(0, [math]::Min(100, $overall))
+    # Throttle: 90ms between redraws
+    $now = Get-Date
+    if (($now - $script:LastDraw).TotalMilliseconds -lt 90) { return }
+    $script:LastDraw = $now
 
-    $bar     = New-ProgressBar -Width $barW -Percent $overall
-    $spinner = New-Spinner
-    $elapsed = (Get-Date) - $script:GlobalStart
+    $width   = Get-Width
+    $overall = Compute-Overall
+    $elapsed = $now - $script:GlobalStart
 
-    # ETA from global progress
+    # ETA from overall rate
     $eta = '--'
     if ($overall -gt 0) {
         $totalSec = $elapsed.TotalSeconds / ($overall / 100.0)
         $left     = $totalSec - $elapsed.TotalSeconds
-        if ($left -le 1) { $eta = 'now' } else { $eta = Format-Duration ([timespan]::FromSeconds($left)) }
+        if ($left -le 1) { $eta = 'now' } else { $eta = Format-Dur ([timespan]::FromSeconds($left)) }
     }
 
-    # Rate (items per second over current step)
-    $rate = '--'
-    if ($script:SubTotal -gt 0) {
-        $stepEl = ((Get-Date) - $script:StepStart).TotalSeconds
-        if ($stepEl -gt 0.5) { $rate = Format-Rate ($script:SubCount / $stepEl) }
+    # Bar fits width minus prefix/suffix
+    # Layout: "  X [BAR] 47%  12s/14s"
+    $spinner = $G.Spinner[$script:SpinIdx++ % $G.Spinner.Count]
+    $suffix  = (' {0,3}%  {1} / {2}' -f $overall, (Format-Dur $elapsed), $eta)
+    $prefix  = "  $spinner ["
+    $barW    = $width - $prefix.Length - $suffix.Length - 2
+    if ($barW -lt 20) { $barW = 20 }
+
+    $filled = [math]::Round($barW * $overall / 100.0)
+    if ($filled -gt $barW) { $filled = $barW }
+    $bar = ($G.Fill * $filled) + ($G.Empty * ($barW - $filled))
+
+    # Three fixed lines
+    $line0 = '  SIGMA PERFORMANCES'
+    $line1 = "$prefix$bar]$suffix"
+    if ($script:TotalSteps -gt 0) {
+        $stepName = if ($script:StepName) { $script:StepName } else { 'Preparing...' }
+        $line2 = ('  Step {0}/{1} {2} {3}' -f $script:StepIndex, $script:TotalSteps, $G.Bullet, $stepName)
+    } else {
+        $line2 = ''
     }
 
-    $stepName = ''
-    if ($script:StepIndex -ge 1 -and $script:StepIndex -le $script:Steps.Count) {
-        $stepName = $script:Steps[$script:StepIndex - 1].Name
-    }
-
-    $lines = @()
-    $lines += ('  SIGMA PERFORMANCES  ' + $G.Dot + '  Optimizing system')
-    $lines += ('  ' + $bar.Text + ('  {0,3}%' -f $overall))
-    $lines += ('  {0}  Step {1}/{2}: {3}' -f $spinner, $script:StepIndex, $script:TotalSteps, $stepName)
-    $sub = $script:SubStatus
-    if ($sub.Length -gt ($width - 8)) { $sub = $sub.Substring(0, $width - 11) + '...' }
-    $lines += ('    ' + $G.Arrow + ' ' + $sub)
-    $lines += ('  ' + ('{0} elapsed  {1} ETA  {2} items/s' -f (Format-Duration $elapsed), $eta, $rate))
-    $lines += ('  ' + ($G.Line * ($width - 4)))
-
-    return $lines
-}
-
-function Get-ChecklistLines {
-    $width = Get-TermWidth
-    $lines = @()
-    foreach ($step in $script:Steps) {
-        switch ($step.State) {
-            'done' {
-                $time = Format-Duration $step.Elapsed
-                $lines += ('  [{0}] {1}/{2}  {3}  {4}' -f $G.Tick, $step.Number, $script:TotalSteps, $step.Name.PadRight(38).Substring(0,38), $time.PadLeft(8))
-            }
-            'active' {
-                $lines += ('  [{0}] {1}/{2}  {3}  running...' -f $G.Spinner[0], $step.Number, $script:TotalSteps, $step.Name.PadRight(38).Substring(0,38))
-            }
-            default {
-                $lines += ('  [ ] {0}/{1}  {2}  pending' -f $step.Number, $script:TotalSteps, $step.Name.PadRight(38).Substring(0,38))
-            }
-        }
-    }
-    return $lines
-}
-
-# ---------------------------------------------------------------------------
-# RENDER
-# ---------------------------------------------------------------------------
-function Render-Frame {
-    if (-not $script:Interactive) { return }
-
-    $now = Get-Date
-    if (($now - $script:LastDraw).TotalMilliseconds -lt 110) { return }
-    $script:LastDraw = $now
-
-    $width = Get-TermWidth
-    $header = Get-HeaderLines
-    $check  = Get-ChecklistLines
-
-    $block = @()
-    $block += $header
-    $block += ''
-    $block += '  CHECKLIST'
-    $block += $check
-    $block += ''
-
-    # Pad every line to width to erase remnants
-    $padded = foreach ($l in $block) {
-        if ($l.Length -lt $width) { $l + (' ' * ($width - $l.Length)) } else { $l.Substring(0, $width) }
-    }
-
+    # Write to fixed rows
     $savedY = 0
     try { $savedY = [Console]::CursorTop } catch {}
 
-    [Console]::SetCursorPosition(0, $script:LayoutTop)
-    $y = $script:LayoutTop
-    foreach ($line in $padded) {
-        if ($y -ge [Console]::BufferHeight) { break }
-        [Console]::SetCursorPosition(0, $y)
-        # Colorise the bar line specially
-        Write-Host $line -NoNewline -ForegroundColor Gray
-        $y++
+    $rows = @($line0, $line1, $line2)
+    for ($i = 0; $i -lt $script:HeaderRows; $i++) {
+        [Console]::SetCursorPosition(0, $script:HeaderTop + $i)
+        $text = Pad-OrClip $rows[$i] $width
+        switch ($i) {
+            0 { Write-Host $text -NoNewline -ForegroundColor DarkCyan }
+            1 { Write-Host $text -NoNewline -ForegroundColor Green }
+            2 { Write-Host $text -NoNewline -ForegroundColor Cyan }
+        }
     }
-    $script:LayoutLines = $y - $script:LayoutTop
 
-    $logTarget = [math]::Max($script:LayoutTop + $script:LayoutLines + 1, $script:LogY)
-    if ($logTarget -ge [Console]::BufferHeight) { $logTarget = [Console]::BufferHeight - 1 }
-    [Console]::SetCursorPosition(0, $logTarget)
-    $script:LogY = [Console]::CursorTop
+    # Restore cursor to log tail
+    $target = [math]::Max($script:LogRow, $script:HeaderTop + $script:HeaderRows + 1)
+    if ($target -ge [Console]::BufferHeight) { $target = [Console]::BufferHeight - 1 }
+    [Console]::SetCursorPosition(0, $target)
+    $script:LogRow = [Console]::CursorTop
 }
 
+# -----------------------------------------------------------------------------
+# LOG (append-only, always below header)
+# -----------------------------------------------------------------------------
 function Write-Log {
     param(
         [string]$Text = '',
@@ -278,71 +191,122 @@ function Write-Log {
         Write-Host $Text -ForegroundColor $Color
         return
     }
-    $width = Get-TermWidth
-    $y = [math]::Max($script:LogY, $script:LayoutTop + $script:LayoutLines + 1)
-    if ($y -ge [Console]::BufferHeight) { $y = [Console]::BufferHeight - 1 }
+
+    $width = Get-Width
+    $y = $script:LogRow
+    $minY = $script:HeaderTop + $script:HeaderRows + 1
+    if ($y -lt $minY) { $y = $minY }
+    if ($y -ge [Console]::BufferHeight) {
+        # Scroll: force console to scroll by writing newline at bottom
+        [Console]::SetCursorPosition(0, [Console]::BufferHeight - 1)
+        Write-Host ''
+        $script:HeaderTop--
+        $y = [Console]::BufferHeight - 1
+    }
     [Console]::SetCursorPosition(0, $y)
-    $line = if ($Text.Length -lt $width) { $Text + (' ' * ($width - $Text.Length)) } else { $Text.Substring(0, $width) }
-    Write-Host $line -ForegroundColor $Color
-    $script:LogY = [Console]::CursorTop
+    Write-Host (Pad-OrClip $Text $width) -ForegroundColor $Color
+    $script:LogRow = [Console]::CursorTop
 }
 
-# ---------------------------------------------------------------------------
-# STEP API
-# ---------------------------------------------------------------------------
-function Register-Step {
-    param([string]$Name)
-    $script:Steps += [pscustomobject]@{
-        Number  = $script:Steps.Count + 1
-        Name    = $Name
-        State   = 'pending'
-        Elapsed = [timespan]::Zero
+function Write-Event {
+    param(
+        [string]$Kind,     # 'step' | 'done' | 'info' | 'warn' | 'err' | 'item'
+        [string]$Text
+    )
+    switch ($Kind) {
+        'done' {
+            Write-Log ('  {0} {1}' -f $G.Tick, $Text) Green
+        }
+        'step' {
+            Write-Log ('  {0} {1}' -f $G.Arrow, $Text) Cyan
+        }
+        'info' {
+            Write-Log ('    {0} {1}' -f $G.Bullet, $Text) DarkGray
+        }
+        'warn' {
+            Write-Log ('    ! {0}' -f $Text) Yellow
+        }
+        'err' {
+            Write-Log ('    {0} {1}' -f $G.Cross, $Text) Red
+        }
+        'item' {
+            Write-Log ('    {0} {1}' -f $G.Bullet, $Text) Gray
+        }
+        default {
+            Write-Log $Text
+        }
     }
-    $script:TotalSteps = $script:Steps.Count
+}
+
+# -----------------------------------------------------------------------------
+# LAYOUT INIT
+# -----------------------------------------------------------------------------
+function Initialize-UI {
+    if (-not $script:Interactive) { return }
+    Clear-Host
+    $script:HeaderTop = [Console]::CursorTop
+    # Reserve header rows by writing blank lines
+    for ($i = 0; $i -lt $script:HeaderRows; $i++) { Write-Host '' }
+    $script:LogRow = [Console]::CursorTop
+}
+
+# -----------------------------------------------------------------------------
+# STEP API
+# -----------------------------------------------------------------------------
+function Begin-Run {
+    param([int]$TotalSteps)
+    $script:TotalSteps  = $TotalSteps
+    $script:StepIndex   = 0
+    $script:SubPercent  = 0
+    $script:GlobalStart = Get-Date
+    Draw-Header
 }
 
 function Start-Step {
-    param([int]$Number)
-    $script:StepIndex = $Number
-    $script:StepStart = Get-Date
+    param(
+        [int]$Number,
+        [string]$Name
+    )
+    $script:StepIndex  = $Number
+    $script:StepName   = $Name
+    $script:StepStart  = Get-Date
     $script:SubPercent = 0
-    $script:SubStatus  = 'Starting...'
-    $script:SubCount   = 0
-    $script:SubTotal   = 0
-    $script:Steps[$Number - 1].State = 'active'
-    Render-Frame
+    Draw-Header
+    Write-Event 'step' ('Step {0}/{1}  {2}' -f $Number, $script:TotalSteps, $Name)
 }
 
-function Update-Progress {
+function Update-Step {
     param(
         [int]$Percent = -1,
-        [string]$Status,
-        [int]$Count,
-        [int]$Total
+        [string]$Item
     )
-    if ($Percent -ge 0) { $script:SubPercent = [math]::Min(100, [math]::Max(0, $Percent)) }
-    if ($PSBoundParameters.ContainsKey('Status')) { $script:SubStatus = $Status }
-    if ($PSBoundParameters.ContainsKey('Count'))  { $script:SubCount = $Count }
-    if ($PSBoundParameters.ContainsKey('Total'))  { $script:SubTotal = $Total }
-    Render-Frame
+    if ($Percent -ge 0) {
+        # Monotonic guard: never move backward
+        if ($Percent -gt $script:SubPercent) { $script:SubPercent = $Percent }
+        if ($script:SubPercent -gt 100)      { $script:SubPercent = 100 }
+    }
+    Draw-Header
+    if ($Item) { Write-Event 'item' $Item }
 }
 
 function Complete-Step {
-    $idx = $script:StepIndex - 1
-    if ($idx -ge 0 -and $idx -lt $script:Steps.Count) {
-        $script:Steps[$idx].State   = 'done'
-        $script:Steps[$idx].Elapsed = (Get-Date) - $script:StepStart
-    }
+    param([string]$Summary)
     $script:SubPercent = 100
-    $script:SubStatus  = 'Complete'
-    Render-Frame
-    Write-Log ('  {0} {1}/{2} {3} finished in {4}' -f $G.Tick, $script:StepIndex, $script:TotalSteps,
-               $script:Steps[$idx].Name, (Format-Duration $script:Steps[$idx].Elapsed)) Green
+    Draw-Header
+    $elapsed = (Get-Date) - $script:StepStart
+    $msg = if ($Summary) { $Summary } else { $script:StepName }
+    Write-Event 'done' ('Step {0}/{1}  {2}  ({3})' -f $script:StepIndex, $script:TotalSteps, $msg, (Format-Dur $elapsed))
 }
 
-# ---------------------------------------------------------------------------
+function Fail-Step {
+    param([string]$Message)
+    $script:Failed = $true
+    Write-Event 'err' $Message
+}
+
+# -----------------------------------------------------------------------------
 # ERROR LOGGING
-# ---------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
 function Set-ErrorLog {
     param([string]$Name)
     $script:ErrorLog = Join-Path $env:TEMP $Name
@@ -358,24 +322,49 @@ function Report-Errors {
     if (-not $script:ErrorLog -or -not (Test-Path $script:ErrorLog)) { return 0 }
     $count = (Get-Content $script:ErrorLog | Measure-Object -Line).Lines
     if ($count -gt 0) {
-        Write-Log ('  {0} {1} errors  {2} log: {3}' -f $G.Cross, $count, $G.Dot, $script:ErrorLog) Yellow
+        Write-Event 'warn' ('{0} errors  ({1})' -f $count, $script:ErrorLog)
         return $count
     }
     Remove-Item $script:ErrorLog -Force -ErrorAction SilentlyContinue
     return 0
 }
 
+# -----------------------------------------------------------------------------
+# CONFIRM PROMPT (below header, on log line)
+# -----------------------------------------------------------------------------
 function Read-Confirm {
-    param([string]$Prompt, [string]$Code = 'YES')
-    Write-Log ''
-    Write-Log ('  {0}  [{1}] ' -f $Prompt, $Code) Yellow
+    param(
+        [string]$Prompt,
+        [string]$Code = 'YES'
+    )
+    if (-not $script:Interactive) {
+        $ans = Read-Host ("$Prompt [$Code]")
+        return ($ans -eq $Code)
+    }
+    $width = Get-Width
+    $y = [math]::Max($script:LogRow, $script:HeaderTop + $script:HeaderRows + 1)
+    [Console]::SetCursorPosition(0, $y)
+    Write-Host (Pad-OrClip ('  ? ' + $Prompt + "  [$Code] ") $width) -NoNewline -ForegroundColor Yellow
     $ans = Read-Host
+    $script:LogRow = [Console]::CursorTop
     return ($ans -eq $Code)
 }
 
-# ---------------------------------------------------------------------------
-# REGISTRY / SERVICE HELPERS (identical behavior)
-# ---------------------------------------------------------------------------
+function Read-Choice {
+    param([string]$Prompt)
+    if (-not $script:Interactive) { return Read-Host $Prompt }
+    $width = Get-Width
+    $y = [math]::Max($script:LogRow, $script:HeaderTop + $script:HeaderRows + 1)
+    [Console]::SetCursorPosition(0, $y)
+    Write-Host (Pad-OrClip ('  ? ' + $Prompt + ' ') $width) -NoNewline -ForegroundColor Yellow
+    $ans = Read-Host
+    $script:LogRow = [Console]::CursorTop
+    return $ans
+}
+
+# -----------------------------------------------------------------------------
+# REGISTRY / SERVICE HELPERS
+# -----------------------------------------------------------------------------
 function Remove-RegValue {
     param([string]$Path, [string]$Name)
     try {
@@ -405,12 +394,12 @@ function Set-RegValue {
 # =============================================================================
 # BOOT
 # =============================================================================
-Initialize-Layout
+Initialize-UI
 
 Write-Log ''
-Write-Log ('  ' + ($G.ThickLine * (Get-TermWidth - 4))) DarkCyan
+Write-Log ('  ' + ($G.Heavy * (Get-Width - 4))) DarkCyan
 Write-Log '    S I G M A   P E R F O R M A N C E S' Green
-Write-Log ('  ' + ($G.ThickLine * (Get-TermWidth - 4))) DarkCyan
+Write-Log ('  ' + ($G.Heavy * (Get-Width - 4))) DarkCyan
 Write-Log ''
 Write-Log '  Applied optimizations, in order:' Yellow
 Write-Log '    1) Windows Defender    disable OR restore (you choose)' Yellow
@@ -429,170 +418,159 @@ if (-not (Read-Confirm -Prompt 'Proceed with ALL optimizations?' -Code 'Y')) {
     exit 0
 }
 
-Write-Log ''
-Write-Log '  Starting in 2 seconds  (Ctrl+C to abort)' DarkGray
-Start-Sleep -Seconds 2
+# =============================================================================
+# RUN
+# =============================================================================
+Begin-Run -TotalSteps 5
 
-# =============================================================================
-# REGISTER STEPS
-# =============================================================================
-Register-Step 'Windows Defender'
-Register-Step 'Device Cleanup'
-Register-Step 'Telemetry Removal'
-Register-Step 'PowerCfg Registry'
-Register-Step 'CPU Optimization'
+# -----------------------------------------------------------------------------
+# STEP 1 - WINDOWS DEFENDER
+# -----------------------------------------------------------------------------
+Start-Step 1 'Windows Defender'
 
-# =============================================================================
-# STEP 1 - DEFENDER (menu)
-# =============================================================================
-Start-Step 1
-Update-Progress -Percent 0 -Status 'Awaiting choice...' -Count 0 -Total 1
-
-Write-Log ''
-Write-Log '  STEP 1 - WINDOWS DEFENDER' Cyan
-Write-Log '    1) DISABLE   write policy DWORDs and stop Defender services' White
-Write-Log '    2) RESTORE   remove the DWORDs written by this script' White
-Write-Log '    3) SKIP      leave Defender untouched' White
-Write-Log ''
-$defChoice = Read-Host '  Enter 1, 2 or 3'
+Write-Event 'info' 'Choose action:'
+Write-Log '        1) DISABLE    write policy DWORDs and stop Defender services' White
+Write-Log '        2) RESTORE    remove the DWORDs written by this script' White
+Write-Log '        3) SKIP       leave Defender untouched' White
+$defChoice = Read-Choice -Prompt 'Enter 1, 2 or 3'
 
 Set-ErrorLog 'sigma_defender_errors.log'
 $defMode = 'SKIPPED'
 
-switch ($defChoice) {
-    '1' {
-        if (Read-Confirm -Prompt 'Type YES to confirm DISABLE Defender' -Code 'YES') {
-            $defenderPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
-            $rtpPolicy      = "$defenderPolicy\Real-Time Protection"
-            $sigPolicy      = "$defenderPolicy\Signature Updates"
-            $spynetPolicy   = "$defenderPolicy\Spynet"
-            $featuresKey    = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
-
-            Update-Progress -Percent 10 -Status 'Writing Defender root DWORDs...'
-            foreach ($v in @('DisableAntiSpyware','DisableRealtimeMonitoring','DisableAntiVirus',
-                             'DisableSpecialRunningModes','DisableRoutinelyTackingAction','ServiceKeepAlive')) {
-                Set-RegDword -Path $defenderPolicy -Name $v -Value 1
-            }
-
-            Update-Progress -Percent 25 -Status 'Writing Real-Time Protection DWORDs...'
-            if (-not (Test-Path $rtpPolicy)) { New-Item -Path $rtpPolicy -Force | Out-Null }
-            foreach ($v in @('DisableBehaviorMonitoring','DisableOnAccesProtection',
-                             'DisableRealtimeMonitoring','DisableScanOnRealtimeEnable')) {
-                Set-RegDword -Path $rtpPolicy -Name $v -Value 1
-            }
-
-            Update-Progress -Percent 35 -Status 'Writing Signature Updates...'
-            if (-not (Test-Path $sigPolicy)) { New-Item -Path $sigPolicy -Force | Out-Null }
-            Set-RegDword -Path $sigPolicy -Name 'ForceUpdateFromMU' -Value 1
-
-            Update-Progress -Percent 45 -Status 'Writing Spynet DWORD...'
-            if (-not (Test-Path $spynetPolicy)) { New-Item -Path $spynetPolicy -Force | Out-Null }
-            Set-RegDword -Path $spynetPolicy -Name 'DisableBlockAtFirstSeen' -Value 1
-
-            Update-Progress -Percent 60 -Status 'Disabling Tamper Protection...'
-            try {
-                if (-not (Test-Path $featuresKey)) { New-Item -Path $featuresKey -Force | Out-Null }
-                New-ItemProperty -Path $featuresKey -Name 'TamperProtection' -Value 4 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-                Set-RegDword -Path $defenderPolicy -Name 'DisableTamperProtection' -Value 1
-            } catch { Write-ErrLog "TamperProtection(disable) : $($_.Exception.Message)" }
-
-            Update-Progress -Percent 75 -Status 'Stopping/disabling Defender services...'
-            $services = @('WinDefend','WdNisSvc','Sense','SecurityHealthService','wscsvc')
-            $i = 0
-            foreach ($name in $services) {
-                $i++
-                Update-Progress -Percent (75 + [int](20 * $i / $services.Count)) -Status "Service: $name" -Count $i -Total $services.Count
-                try {
-                    Stop-Service -Name $name -Force -ErrorAction SilentlyContinue 2>> $script:ErrorLog
-                    Set-Service  -Name $name -StartupType Disabled -ErrorAction Stop 2>> $script:ErrorLog
-                } catch { Write-ErrLog "$name : $($_.Exception.Message)" }
-            }
-            $defMode = 'DISABLED'
-        }
-    }
-    '2' {
+if ($defChoice -eq '1') {
+    if (Read-Confirm -Prompt 'Type YES to confirm DISABLE Defender' -Code 'YES') {
         $defenderPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
         $rtpPolicy      = "$defenderPolicy\Real-Time Protection"
         $sigPolicy      = "$defenderPolicy\Signature Updates"
         $spynetPolicy   = "$defenderPolicy\Spynet"
         $featuresKey    = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
 
-        Update-Progress -Percent 10 -Status 'Deleting Defender root DWORDs...'
+        Update-Step -Percent 10 -Item 'Writing root policy DWORDs'
         foreach ($v in @('DisableAntiSpyware','DisableRealtimeMonitoring','DisableAntiVirus',
-                         'DisableSpecialRunningModes','DisableRoutinelyTackingAction',
-                         'ServiceKeepAlive','DisableTamperProtection')) {
-            Remove-RegValue -Path $defenderPolicy -Name $v
+                         'DisableSpecialRunningModes','DisableRoutinelyTackingAction','ServiceKeepAlive')) {
+            Set-RegDword -Path $defenderPolicy -Name $v -Value 1
         }
-        Update-Progress -Percent 40 -Status 'Deleting Real-Time Protection DWORDs...'
+
+        Update-Step -Percent 25 -Item 'Writing Real-Time Protection DWORDs'
+        if (-not (Test-Path $rtpPolicy)) { New-Item -Path $rtpPolicy -Force | Out-Null }
         foreach ($v in @('DisableBehaviorMonitoring','DisableOnAccesProtection',
                          'DisableRealtimeMonitoring','DisableScanOnRealtimeEnable')) {
-            Remove-RegValue -Path $rtpPolicy -Name $v
+            Set-RegDword -Path $rtpPolicy -Name $v -Value 1
         }
-        Update-Progress -Percent 60 -Status 'Deleting Signature Updates...'
-        Remove-RegValue -Path $sigPolicy -Name 'ForceUpdateFromMU'
-        Update-Progress -Percent 75 -Status 'Deleting Spynet DWORD...'
-        Remove-RegValue -Path $spynetPolicy -Name 'DisableBlockAtFirstSeen'
-        Update-Progress -Percent 90 -Status 'Deleting TamperProtection DWORD...'
-        Remove-RegValue -Path $featuresKey -Name 'TamperProtection'
-        $defMode = 'RESTORED'
+
+        Update-Step -Percent 35 -Item 'Writing Signature Updates'
+        if (-not (Test-Path $sigPolicy)) { New-Item -Path $sigPolicy -Force | Out-Null }
+        Set-RegDword -Path $sigPolicy -Name 'ForceUpdateFromMU' -Value 1
+
+        Update-Step -Percent 45 -Item 'Writing Spynet DWORD'
+        if (-not (Test-Path $spynetPolicy)) { New-Item -Path $spynetPolicy -Force | Out-Null }
+        Set-RegDword -Path $spynetPolicy -Name 'DisableBlockAtFirstSeen' -Value 1
+
+        Update-Step -Percent 60 -Item 'Disabling Tamper Protection'
+        try {
+            if (-not (Test-Path $featuresKey)) { New-Item -Path $featuresKey -Force | Out-Null }
+            New-ItemProperty -Path $featuresKey -Name 'TamperProtection' -Value 4 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+            Set-RegDword -Path $defenderPolicy -Name 'DisableTamperProtection' -Value 1
+        } catch { Write-ErrLog "TamperProtection(disable) : $($_.Exception.Message)" }
+
+        $services = @('WinDefend','WdNisSvc','Sense','SecurityHealthService','wscsvc')
+        $i = 0
+        foreach ($name in $services) {
+            $i++
+            Update-Step -Percent (75 + [int](20 * $i / $services.Count)) -Item "Service: $name"
+            try {
+                Stop-Service -Name $name -Force -ErrorAction SilentlyContinue 2>> $script:ErrorLog
+                Set-Service  -Name $name -StartupType Disabled -ErrorAction Stop 2>> $script:ErrorLog
+            } catch { Write-ErrLog "$name : $($_.Exception.Message)" }
+        }
+        $defMode = 'DISABLED'
+    } else {
+        Write-Event 'warn' 'Disable not confirmed, skipping Defender'
     }
 }
-$null = Report-Errors
-Complete-Step
+elseif ($defChoice -eq '2') {
+    $defenderPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender'
+    $rtpPolicy      = "$defenderPolicy\Real-Time Protection"
+    $sigPolicy      = "$defenderPolicy\Signature Updates"
+    $spynetPolicy   = "$defenderPolicy\Spynet"
+    $featuresKey    = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features'
 
-# =============================================================================
+    Update-Step -Percent 10 -Item 'Deleting root policy DWORDs'
+    foreach ($v in @('DisableAntiSpyware','DisableRealtimeMonitoring','DisableAntiVirus',
+                     'DisableSpecialRunningModes','DisableRoutinelyTackingAction',
+                     'ServiceKeepAlive','DisableTamperProtection')) {
+        Remove-RegValue -Path $defenderPolicy -Name $v
+    }
+    Update-Step -Percent 40 -Item 'Deleting Real-Time Protection DWORDs'
+    foreach ($v in @('DisableBehaviorMonitoring','DisableOnAccesProtection',
+                     'DisableRealtimeMonitoring','DisableScanOnRealtimeEnable')) {
+        Remove-RegValue -Path $rtpPolicy -Name $v
+    }
+    Update-Step -Percent 60 -Item 'Deleting Signature Updates'
+    Remove-RegValue -Path $sigPolicy -Name 'ForceUpdateFromMU'
+    Update-Step -Percent 75 -Item 'Deleting Spynet DWORD'
+    Remove-RegValue -Path $spynetPolicy -Name 'DisableBlockAtFirstSeen'
+    Update-Step -Percent 90 -Item 'Deleting TamperProtection DWORD'
+    Remove-RegValue -Path $featuresKey -Name 'TamperProtection'
+    $defMode = 'RESTORED'
+}
+else {
+    Write-Event 'warn' 'Defender step skipped'
+}
+
+$null = Report-Errors
+Complete-Step ('Windows Defender - {0}' -f $defMode)
+
+# -----------------------------------------------------------------------------
 # STEP 2 - DEVICE CLEANUP
-# =============================================================================
-Start-Step 2
+# -----------------------------------------------------------------------------
+Start-Step 2 'Device Cleanup'
 Set-ErrorLog 'sigma_device_cleanup_errors.log'
 
-Update-Progress -Percent 5 -Status 'Scanning for unknown devices...'
+Update-Step -Percent 5 -Item 'Scanning for unknown devices'
 $unknown = @(Get-PnpDevice | Where-Object { $_.Status -eq 'Unknown' })
 if ($unknown.Count -eq 0) {
-    Update-Progress -Percent 25 -Status 'No unknown devices.'
+    Update-Step -Percent 25 -Item 'No unknown devices'
 } else {
     $i = 0
     foreach ($d in $unknown) {
         $i++
-        Update-Progress -Percent (5 + [int](20 * $i / $unknown.Count)) -Status "Removing unknown: $($d.FriendlyName)" -Count $i -Total $unknown.Count
+        Update-Step -Percent (5 + [int](20 * $i / $unknown.Count)) -Item ("remove unknown: {0}" -f $d.FriendlyName)
         pnputil /remove-device $d.InstanceId 2>> $script:ErrorLog | Out-Null
     }
 }
 
-Update-Progress -Percent 30 -Status 'Scanning for ghost devices...'
+Update-Step -Percent 30 -Item 'Scanning for ghost devices'
 $ghost = @(Get-PnpDevice | Where-Object { $_.Present -eq $false })
 if ($ghost.Count -eq 0) {
-    Update-Progress -Percent 75 -Status 'No ghost devices.'
+    Update-Step -Percent 75 -Item 'No ghost devices'
 } else {
-    Write-Log ''
-    Write-Log '  Ghost devices found:' Cyan
-    foreach ($d in $ghost) { Write-Log ("    $($G.Dot) $($d.FriendlyName)  (Status: $($d.Status))") DarkGray }
-    Write-Log ''
-    Write-Log '  Removing ghost devices can break old configurations.' Red
-    if (Read-Confirm -Prompt 'Proceed with ghost device removal?' -Code 'YES') {
+    Write-Event 'info' ("{0} ghost devices found:" -f $ghost.Count)
+    foreach ($d in $ghost) { Write-Event 'item' ("- {0}  (Status: {1})" -f $d.FriendlyName, $d.Status) }
+    if (Read-Confirm -Prompt 'Remove ghost devices?' -Code 'YES') {
         $i = 0
         foreach ($d in $ghost) {
             $i++
-            Update-Progress -Percent (30 + [int](45 * $i / $ghost.Count)) -Status "Removing ghost: $($d.FriendlyName)" -Count $i -Total $ghost.Count
+            Update-Step -Percent (30 + [int](45 * $i / $ghost.Count)) -Item ("remove ghost: {0}" -f $d.FriendlyName)
             pnputil /remove-device $d.InstanceId 2>> $script:ErrorLog | Out-Null
         }
     } else {
-        Write-Log '  Ghost device removal skipped.' Yellow
+        Write-Event 'warn' 'Ghost device removal skipped'
     }
 }
 
-Update-Progress -Percent 95 -Status 'Rescanning hardware...'
+Update-Step -Percent 95 -Item 'Rescanning hardware'
 pnputil /scan-devices 2>> $script:ErrorLog | Out-Null
 $null = Report-Errors
-Complete-Step
+Complete-Step ('Device Cleanup - {0} unknown, {1} ghost handled' -f $unknown.Count, $ghost.Count)
 
-# =============================================================================
-# STEP 3 - TELEMETRY
-# =============================================================================
-Start-Step 3
+# -----------------------------------------------------------------------------
+# STEP 3 - TELEMETRY REMOVAL
+# -----------------------------------------------------------------------------
+Start-Step 3 'Telemetry & Tracking Removal'
 Set-ErrorLog 'sigma_privacy_errors.log'
 
-Update-Progress -Percent 5 -Status 'Writing Telemetry registry keys...'
+Update-Step -Percent 5 -Item 'Writing DataCollection policy keys'
 foreach ($p in @(
     'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection',
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection',
@@ -605,13 +583,14 @@ New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\PolicyManager\default\WiFi\Allo
 New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config' -Name 'AutoConnectAllowedOEM' -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy' -Name 'TailoredExperiencesWithDiagnosticDataEnabled' -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 
-Update-Progress -Percent 30 -Status 'Disabling telemetry services...'
+Update-Step -Percent 30 -Item 'Disabling telemetry services'
 foreach ($s in @('DiagTrack','dmwappushservice')) {
+    Update-Step -Item "service: $s"
     Stop-Service $s -ErrorAction SilentlyContinue 2>> $script:ErrorLog
     Set-Service  $s -StartupType Disabled -ErrorAction SilentlyContinue 2>> $script:ErrorLog
 }
 
-Update-Progress -Percent 50 -Status 'Disabling telemetry scheduled tasks...'
+Update-Step -Percent 50 -Item 'Disabling telemetry scheduled tasks'
 $tasks = @(
     '\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser',
     '\Microsoft\Windows\Application Experience\ProgramDataUpdater',
@@ -623,29 +602,29 @@ $tasks = @(
 $ti = 0
 foreach ($t in $tasks) {
     $ti++
-    Update-Progress -Percent (50 + [int](20 * $ti / $tasks.Count)) -Status "Task: $(Split-Path $t -Leaf)" -Count $ti -Total $tasks.Count
+    Update-Step -Percent (50 + [int](20 * $ti / $tasks.Count)) -Item ("task: {0}" -f (Split-Path $t -Leaf))
     Disable-ScheduledTask -TaskPath (Split-Path $t -Parent) -TaskName (Split-Path $t -Leaf) -ErrorAction SilentlyContinue 2>> $script:ErrorLog
 }
 
-Update-Progress -Percent 75 -Status 'Disabling background apps (global)...'
+Update-Step -Percent 75 -Item 'Disabling background apps (global policy)'
 New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy' -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy' -Name 'LetAppsRunInBackground' -Value 2 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 
-Update-Progress -Percent 88 -Status 'Disabling Windows Error Reporting...'
+Update-Step -Percent 88 -Item 'Disabling Windows Error Reporting'
 New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Force -ErrorAction SilentlyContinue | Out-Null
 New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Name 'Disabled' -Value 1 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
 Set-Service  'WerSvc' -StartupType Disabled -ErrorAction SilentlyContinue 2>> $script:ErrorLog
 Stop-Service 'WerSvc' -ErrorAction SilentlyContinue 2>> $script:ErrorLog
 
-Update-Progress -Percent 95 -Status 'Disabling Task Scheduler history logging...'
+Update-Step -Percent 95 -Item 'Disabling Task Scheduler history logging'
 wevtutil set-log 'Microsoft-Windows-TaskScheduler/Operational' /enabled:false 2>> $script:ErrorLog
 $null = Report-Errors
-Complete-Step
+Complete-Step 'Telemetry & Tracking Removal'
 
-# =============================================================================
+# -----------------------------------------------------------------------------
 # STEP 4 - POWERCfg REGISTRY
-# =============================================================================
-Start-Step 4
+# -----------------------------------------------------------------------------
+Start-Step 4 'PowerCfg Registry'
 Set-ErrorLog 'sigma_powercfg_registry_errors.log'
 
 $policiesHex = @'
@@ -655,25 +634,23 @@ $policiesHex = @'
 00,00,01,64,64,64,64,00,00
 '@
 $policiesBytes = [byte[]]($policiesHex -split ',' | ForEach-Object { [Convert]::ToByte($_.Trim(), 16) })
-if ($policiesBytes.Count -ne 80) {
-    Write-ErrLog "Policies hex parsed to $($policiesBytes.Count) bytes; expected 80."
-}
+if ($policiesBytes.Count -ne 80) { Write-ErrLog "Policies hex parsed to $($policiesBytes.Count) bytes; expected 80." }
 
-Update-Progress -Percent 30 -Status "Writing CurrentPowerPolicy='4'..."
+Update-Step -Percent 30 -Item "CurrentPowerPolicy = '4'"
 Set-RegValue -Path 'HKCU:\Control Panel\PowerCfg' -Name 'CurrentPowerPolicy' -Value '4' -Type String
 
-Update-Progress -Percent 70 -Status 'Writing GlobalPowerPolicy hex...'
+Update-Step -Percent 70 -Item 'GlobalPowerPolicy Policies blob'
 Set-RegValue -Path 'HKCU:\Control Panel\PowerCfg\GlobalPowerPolicy' -Name 'Policies' -Value $policiesBytes -Type Binary
 $null = Report-Errors
-Complete-Step
+Complete-Step 'PowerCfg Registry'
 
-# =============================================================================
+# -----------------------------------------------------------------------------
 # STEP 5 - CPU OPTIMIZATION
-# =============================================================================
-Start-Step 5
+# -----------------------------------------------------------------------------
+Start-Step 5 'CPU Optimization'
 Set-ErrorLog 'sigma_optimization_errors.log'
 
-Update-Progress -Percent 3 -Status 'Activating Ultimate Performance scheme...'
+Update-Step -Percent 3 -Item 'Activating Ultimate Performance scheme'
 powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>> $script:ErrorLog | Out-Null
 powercfg -setactive       e9a42b02-d5df-448d-aa00-03f14749eb61 2>> $script:ErrorLog | Out-Null
 
@@ -696,46 +673,41 @@ $total = $keys.Count
 $idx = 0
 foreach ($k in $keys) {
     $idx++
-    Update-Progress -Percent (5 + [int](93 * $idx / $total)) -Status ("Applying: $k") -Count $idx -Total $total
+    Update-Step -Percent (5 + [int](93 * $idx / $total)) -Item ("powercfg: $k")
     powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR $k $cpu[$k] 2>> $script:ErrorLog | Out-Null
     powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR $k $cpu[$k] 2>> $script:ErrorLog | Out-Null
 }
 
-Update-Progress -Percent 98 -Status 'Applying extra processor GUID...'
+Update-Step -Percent 98 -Item 'Applying extra processor GUID'
 powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 94d3a615-a899-4ac5-ae2b-e4d8f634367f 1 2>> $script:ErrorLog | Out-Null
 powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 94d3a615-a899-4ac5-ae2b-e4d8f634367f 1 2>> $script:ErrorLog | Out-Null
 
-Update-Progress -Percent 99 -Status 'Committing power scheme...'
+Update-Step -Percent 99 -Item 'Committing power scheme'
 powercfg -setactive SCHEME_CURRENT 2>> $script:ErrorLog | Out-Null
 $null = Report-Errors
-Complete-Step
+Complete-Step 'CPU Optimization'
 
 # =============================================================================
-# SUMMARY
+# FINAL STATE + SUMMARY
 # =============================================================================
-Write-Log ''
-Write-Log ('  ' + ($G.ThickLine * (Get-TermWidth - 4))) DarkCyan
-Write-Log '    S I G M A   P E R F O R M A N C E S   ' + $G.Dot + '   COMPLETE' Green
-Write-Log ('  ' + ($G.ThickLine * (Get-TermWidth - 4))) DarkCyan
-Write-Log ''
+$script:SubPercent = 100
+Draw-Header
 
-$total = (Get-Date) - $script:GlobalStart
-foreach ($s in $script:Steps) {
-    $t = Format-Duration $s.Elapsed
-    Write-Log ('  {0} {1}/{2}  {3} {4}' -f $G.Tick, $s.Number, $script:TotalSteps, $s.Name.PadRight(36), $t.PadLeft(8)) Green
-}
+$elapsed = (Get-Date) - $script:GlobalStart
 Write-Log ''
-Write-Log ('  Total time: {0}' -f (Format-Duration $total)) Cyan
-Write-Log ''
-Write-Log '  System reboot required.' Yellow
-Write-Log ''
-Write-Log '  I hope you created a restore point!' Magenta
-Write-Log '  Have a good day.' Cyan
-Write-Log ''
-
-$ans = Read-Host '  Press R to reboot now, or Q to quit'
-if ($ans -eq 'R' -or $ans -eq 'r') {
-    shutdown /r /f /t 0
+Write-Log ('  ' + ($G.Heavy * (Get-Width - 4))) DarkCyan
+if ($script:Failed) {
+    Write-Log '    COMPLETED WITH ERRORS' Red
 } else {
-    exit 0
+    Write-Log '    COMPLETE' Green
 }
+Write-Log ('  ' + ($G.Heavy * (Get-Width - 4))) DarkCyan
+Write-Log ('  Total time: {0}' -f (Format-Dur $elapsed)) Cyan
+Write-Log ''
+Write-Log '  Reboot required to finish applying changes.' Yellow
+Write-Log '  I hope you created a restore point.' Magenta
+Write-Log ''
+
+$ans = Read-Choice -Prompt 'Press R to reboot now, or Q to quit'
+if ($ans -eq 'R' -or $ans -eq 'r') { shutdown /r /f /t 0 }
+exit 0
