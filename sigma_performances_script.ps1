@@ -21,7 +21,6 @@ $script:ScriptStart = Get-Date
 # VISUAL ENGINE  —  presentation only, zero logic impact
 # =============================================================================
 
-# --- Capability detection ----------------------------------------------------
 $script:TermWidth = 80
 try {
     $w = $Host.UI.RawUI.WindowSize.Width
@@ -35,114 +34,105 @@ $script:TrueColor = $script:UseAnsi -and (
     ($env:TERM_PROGRAM -in @('vscode','iTerm.app','WezTerm','kitty','ghostty'))
 )
 
-# --- Palette (RGB triples) ---------------------------------------------------
-$script:Colors = @{
-    Cyan   = @(0,   220, 255)
-    Blue   = @(80,  140, 255)
-    Purple = @(160, 100, 255)
-    Pink   = @(255, 110, 200)
-    Green  = @(80,  220, 130)
-    Yellow = @(255, 205, 80)
-    Red    = @(255, 90,  90)
-    White  = @(240, 240, 245)
-    Gray   = @(140, 140, 155)
-    Dim    = @(75,  75,  95)
+# --- SAFE PALETTE: real ConsoleColor enums (can be passed to -ForegroundColor)
+$script:Color = @{
+    OK     = [System.ConsoleColor]::Green
+    INFO   = [System.ConsoleColor]::Cyan
+    WARN   = [System.ConsoleColor]::Yellow
+    FAIL   = [System.ConsoleColor]::Red
+    MUTED  = [System.ConsoleColor]::DarkGray
+    ACCENT = [System.ConsoleColor]::Magenta
+    BORDER = [System.ConsoleColor]::DarkCyan
+    TITLE  = [System.ConsoleColor]::White
+    GRAY   = [System.ConsoleColor]::Gray
+    DIM    = [System.ConsoleColor]::DarkGray
 }
 
-# --- RGB -> ConsoleColor fallback mapper ------------------------------------
-function ConvertTo-ConsoleColor {
-    param([int[]]$RGB)
-    if (-not $RGB -or $RGB.Count -lt 3) { return 'Cyan' }
-    $r = $RGB[0]; $g = $RGB[1]; $b = $RGB[2]
-    $max = [Math]::Max($r, [Math]::Max($g, $b))
-    $min = [Math]::Min($r, [Math]::Min($g, $b))
-    $lum = ($max + $min) / 2
-
-    if ($min -gt 210)                                        { return 'White' }
-    if ($lum -lt 85)                                         { return 'DarkGray' }
-    if ($r -gt 200 -and $g -gt 150 -and $b -lt 130)          { return 'Yellow' }
-    if ($r -gt 200 -and $g -lt 130 -and $b -lt 130)          { return 'Red' }
-    if ($g -gt 180 -and $g -ge $r -and $g -ge $b)            { return 'Green' }
-    if ($r -gt 130 -and $b -gt 180 -and $g -lt 140)          { return 'Magenta' }
-    if ($g -gt 180 -and $b -gt 180 -and $r -lt 120)          { return 'Cyan' }
-    if ($b -gt 180 -and $b -ge $r -and $b -ge $g)            { return 'Blue' }
-    return 'Gray'
+# --- RGB lookup for truecolor rendering (internal only, never passed to -ForegroundColor)
+$script:RGB = @{
+    Black       = @(0, 0, 0)
+    DarkBlue    = @(0, 80, 180)
+    DarkGreen   = @(0, 130, 60)
+    DarkCyan    = @(0, 130, 130)
+    DarkRed     = @(160, 40, 40)
+    DarkMagenta = @(130, 40, 130)
+    DarkYellow  = @(180, 160, 40)
+    Gray        = @(160, 160, 170)
+    DarkGray    = @(90, 90, 105)
+    Blue        = @(80, 140, 255)
+    Green       = @(80, 220, 130)
+    Cyan        = @(0, 220, 255)
+    Red         = @(255, 90, 90)
+    Magenta     = @(200, 100, 255)
+    Yellow      = @(255, 205, 80)
+    White       = @(240, 240, 245)
 }
 
-# --- Core ANSI helpers -------------------------------------------------------
+function Get-RGBFromColor {
+    param([System.ConsoleColor]$Color)
+    $key = $Color.ToString()
+    if ($script:RGB.ContainsKey($key)) { return $script:RGB[$key] }
+    return @(200, 200, 200)
+}
+
+# --- Gradient builder (ConsoleColor endpoints only) --------------------------
 function Get-GradientString {
     param(
         [string]$Text,
-        [int[]]$StartRGB,
-        [int[]]$EndRGB,
-        [int[]]$MidRGB = $null
+        [System.ConsoleColor]$StartColor,
+        [System.ConsoleColor]$EndColor
     )
     if (-not $script:TrueColor) { return $Text }
     if ($Text.Length -eq 0) { return "" }
 
+    $srgb = Get-RGBFromColor $StartColor
+    $ergb = Get-RGBFromColor $EndColor
+
     $sb = [System.Text.StringBuilder]::new()
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $t = if ($Text.Length -le 1) { 0 } else { $i / ($Text.Length - 1) }
-        if ($MidRGB) {
-            if ($t -le 0.5) {
-                $u = $t * 2
-                $r = [int]($StartRGB[0] + ($MidRGB[0] - $StartRGB[0]) * $u)
-                $g = [int]($StartRGB[1] + ($MidRGB[1] - $StartRGB[1]) * $u)
-                $b = [int]($StartRGB[2] + ($MidRGB[2] - $StartRGB[2]) * $u)
-            } else {
-                $u = ($t - 0.5) * 2
-                $r = [int]($MidRGB[0] + ($EndRGB[0] - $MidRGB[0]) * $u)
-                $g = [int]($MidRGB[1] + ($EndRGB[1] - $MidRGB[1]) * $u)
-                $b = [int]($MidRGB[2] + ($EndRGB[2] - $MidRGB[2]) * $u)
-            }
-        } else {
-            $r = [int]($StartRGB[0] + ($EndRGB[0] - $StartRGB[0]) * $t)
-            $g = [int]($StartRGB[1] + ($EndRGB[1] - $StartRGB[1]) * $t)
-            $b = [int]($StartRGB[2] + ($EndRGB[2] - $StartRGB[2]) * $t)
-        }
+        $r = [int]($srgb[0] + ($ergb[0] - $srgb[0]) * $t)
+        $g = [int]($srgb[1] + ($ergb[1] - $srgb[1]) * $t)
+        $b = [int]($srgb[2] + ($ergb[2] - $srgb[2]) * $t)
         [void]$sb.Append("`e[38;2;${r};${g};${b}m$($Text[$i])")
     }
     [void]$sb.Append("`e[0m")
     return $sb.ToString()
 }
 
-# ---------------------------------------------------------------
-# FIXED: fallback now maps RGB to a real ConsoleColor enum.
-# ---------------------------------------------------------------
+# --- Unified writer (SAFE: parameter is ConsoleColor, not array) -------------
 function Write-RGB {
     param(
         [string]$Text = "",
-        [int[]]$RGB,
+        [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan,
         [switch]$NoNewline
     )
-    if ($script:TrueColor -and $RGB) {
-        $esc = "`e[38;2;$($RGB[0]);$($RGB[1]);$($RGB[2])m$Text`e[0m"
+    if ($script:TrueColor) {
+        $rgb = Get-RGBFromColor $Color
+        $esc = "`e[38;2;$($rgb[0]);$($rgb[1]);$($rgb[2])m$Text`e[0m"
         Write-Host $esc -NoNewline:$NoNewline
     } else {
-        $cc = 'Cyan'
-        if ($RGB) { $cc = ConvertTo-ConsoleColor $RGB }
-        Write-Host $Text -ForegroundColor $cc -NoNewline:$NoNewline
+        Write-Host $Text -ForegroundColor $Color -NoNewline:$NoNewline
     }
 }
 
 function Write-GradientLine {
     param(
         [string]$Text,
-        [int[]]$Start,
-        [int[]]$End,
-        [int[]]$Mid = $null,
+        [System.ConsoleColor]$StartColor,
+        [System.ConsoleColor]$EndColor,
         [string]$Indent = "  "
     )
     if ($script:TrueColor) {
-        Write-Host ($Indent + (Get-GradientString -Text $Text -StartRGB $Start -EndRGB $End -MidRGB $Mid))
+        Write-Host ($Indent + (Get-GradientString -Text $Text -StartColor $StartColor -EndColor $EndColor))
     } else {
-        Write-Host ($Indent + $Text) -ForegroundColor Cyan
+        Write-Host ($Indent + $Text) -ForegroundColor $StartColor
     }
 }
 
 # --- Structural primitives ---------------------------------------------------
 function Write-Rule {
-    param([string]$Label = "", [int[]]$Color = $script:Colors.Cyan)
+    param([string]$Label = "", [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan)
     $w = $script:TermWidth - 4
     if ($Label) {
         $labelPart = "  $Label  "
@@ -154,33 +144,33 @@ function Write-Rule {
     } else {
         $line = "─" * $w
     }
-    Write-GradientLine -Text $line -Start $Color -End $script:Colors.Purple
+    Write-GradientLine -Text $line -StartColor $Color -EndColor $script:Color.ACCENT
 }
 
 function Write-Panel {
     param(
         [string]$Title,
         [string[]]$Body,
-        [int[]]$AccentColor = $script:Colors.Cyan
+        [System.ConsoleColor]$AccentColor = [System.ConsoleColor]::Cyan
     )
     $w = $script:TermWidth - 4
     $top = "╭" + ("─" * ($w - 2)) + "╮"
     $bot = "╰" + ("─" * ($w - 2)) + "╯"
     Write-Host ""
-    Write-GradientLine -Text $top -Start $AccentColor -End $script:Colors.Purple
+    Write-GradientLine -Text $top -StartColor $AccentColor -EndColor $script:Color.ACCENT
     if ($Title) {
         $pad = [Math]::Floor(($w - 4 - $Title.Length) / 2)
         if ($pad -lt 0) { $pad = 0 }
         $titleLine = "│" + (" " * $pad) + $Title + (" " * ($w - 4 - $pad - $Title.Length)) + " │"
-        Write-RGB -Text ("  " + $titleLine) -RGB $script:Colors.White
+        Write-RGB -Text ("  " + $titleLine) -Color $script:Color.TITLE
         $div = "├" + ("─" * ($w - 2)) + "┤"
-        Write-GradientLine -Text $div -Start $AccentColor -End $script:Colors.Purple
+        Write-GradientLine -Text $div -StartColor $AccentColor -EndColor $script:Color.ACCENT
     }
     foreach ($line in $Body) {
         $padded = "│  " + $line.PadRight($w - 4) + " │"
         Write-Host ("  " + $padded) -ForegroundColor Gray
     }
-    Write-GradientLine -Text $bot -Start $AccentColor -End $script:Colors.Purple
+    Write-GradientLine -Text $bot -StartColor $AccentColor -EndColor $script:Color.ACCENT
     Write-Host ""
 }
 
@@ -192,40 +182,38 @@ function Write-StepBanner {
     }
     Write-Host ""
     $label = "STEP $('{0:D2}' -f $Step) / $('{0:D2}' -f $Total)  ·  $($Title.ToUpper())"
-    Write-Rule -Label $label -Color $script:Colors.Purple
+    Write-Rule -Label $label -Color $script:Color.ACCENT
     Write-Host ""
 }
 
-# --- Semantic result chips ---------------------------------------------------
-# FIXED: all four now route the trailing message through Write-RGB instead
-# of Write-Host -ForegroundColor with an RGB array.
+# --- Semantic result chips (all SAFE — enum in, enum out) --------------------
 function Write-ResultOK {
     param([string]$Msg)
-    Write-RGB "    ✓  " $script:Colors.Green -NoNewline
-    Write-RGB $Msg $script:Colors.White
+    Write-RGB "    ✓  " $script:Color.OK -NoNewline
+    Write-RGB $Msg     $script:Color.TITLE
 }
 function Write-ResultInfo {
     param([string]$Msg)
-    Write-RGB "    ℹ  " $script:Colors.Cyan -NoNewline
-    Write-RGB $Msg $script:Colors.Gray
+    Write-RGB "    ℹ  " $script:Color.INFO -NoNewline
+    Write-RGB $Msg     $script:Color.GRAY
 }
 function Write-ResultWarn {
     param([string]$Msg)
-    Write-RGB "    ⚠  " $script:Colors.Yellow -NoNewline
-    Write-RGB $Msg $script:Colors.Yellow
+    Write-RGB "    ⚠  " $script:Color.WARN -NoNewline
+    Write-RGB $Msg     $script:Color.WARN
 }
 function Write-ResultSkip {
     param([string]$Msg)
-    Write-RGB "    »  " $script:Colors.Yellow -NoNewline
-    Write-RGB $Msg $script:Colors.Yellow
+    Write-RGB "    »  " $script:Color.WARN -NoNewline
+    Write-RGB $Msg     $script:Color.WARN
 }
 function Write-ResultFail {
     param([string]$Msg)
-    Write-RGB "    ✗  " $script:Colors.Red -NoNewline
-    Write-RGB $Msg $script:Colors.Red
+    Write-RGB "    ✗  " $script:Color.FAIL -NoNewline
+    Write-RGB $Msg     $script:Color.FAIL
 }
 
-# --- Cinematic splash --------------------------------------------------------
+# --- Cinematic splash (RGB used internally only, never to -ForegroundColor) --
 function Show-Splash {
     $logo = @(
         '███████╗██╗ ██████╗ ███╗   ███╗ █████╗ ',
@@ -235,29 +223,26 @@ function Show-Splash {
         '███████║██║╚██████╔╝██║ ╚═╝ ██║██║  ██║',
         '╚══════╝╚═╝ ╚═════╝ ╚═╝     ╚═╝╚═╝  ╚═╝'
     )
-    $stops = @(
-        @(0, 220, 255),
-        @(160, 100, 255),
-        @(255, 110, 200)
-    )
     $lineCount = $logo.Count
 
     Write-Host ""
     for ($i = 0; $i -lt $lineCount; $i++) {
         $t = $i / ($lineCount - 1)
-        if ($t -le 0.5) {
-            $u = $t * 2
-            $r = [int]($stops[0][0] + ($stops[1][0] - $stops[0][0]) * $u)
-            $g = [int]($stops[0][1] + ($stops[1][1] - $stops[0][1]) * $u)
-            $b = [int]($stops[0][2] + ($stops[1][2] - $stops[0][2]) * $u)
-        } else {
-            $u = ($t - 0.5) * 2
-            $r = [int]($stops[1][0] + ($stops[2][0] - $stops[1][0]) * $u)
-            $g = [int]($stops[1][1] + ($stops[2][1] - $stops[1][1]) * $u)
-            $b = [int]($stops[1][2] + ($stops[2][2] - $stops[1][2]) * $u)
-        }
+        $srgb = @(0, 220, 255)
+        $ergb = @(200, 100, 255)
+        $r = [int]($srgb[0] + ($ergb[0] - $srgb[0]) * $t)
+        $g = [int]($srgb[1] + ($ergb[1] - $srgb[1]) * $t)
+        $b = [int]($srgb[2] + ($ergb[2] - $srgb[2]) * $t)
+
         $pad = [Math]::Max(0, [int](($script:TermWidth - $logo[$i].Length) / 2))
-        Write-RGB -Text ((" " * $pad) + $logo[$i]) -RGB @($r, $g, $b)
+        $lineText = (" " * $pad) + $logo[$i]
+
+        if ($script:TrueColor) {
+            Write-Host "`e[38;2;${r};${g};${b}m$lineText`e[0m"
+        } else {
+            $cc = if ($i -lt 3) { [System.ConsoleColor]::Cyan } else { [System.ConsoleColor]::Magenta }
+            Write-Host $lineText -ForegroundColor $cc
+        }
         Start-Sleep -Milliseconds 35
     }
     Write-Host ""
@@ -282,7 +267,7 @@ function Show-Environment {
     $host_ = $env:COMPUTERNAME
     if (-not $host_) { $host_ = $env:USERDOMAIN }
     $user = $env:USERNAME
-    $psv = $PSVersionTable.PSVersion.ToString()
+    $psv  = $PSVersionTable.PSVersion.ToString()
     $term = if ($env:WT_SESSION) { 'Windows Terminal' }
             elseif ($env:TERM_PROGRAM) { $env:TERM_PROGRAM }
             else { 'Console Host' }
@@ -317,7 +302,7 @@ function Show-BootSequence {
         Write-Host " $($item[0])" -NoNewline -ForegroundColor DarkGray
         Start-Sleep -Milliseconds 160
         Write-Host "   " -NoNewline
-        Write-RGB "✓" $script:Colors.Green -NoNewline
+        Write-RGB "✓" $script:Color.OK -NoNewline
         Write-Host " $($item[1])" -ForegroundColor DarkGray
     }
     Write-Host ""
@@ -371,9 +356,9 @@ Write-Panel -Title "THIS SCRIPT APPLIES" -Body @(
     "  03   Telemetry Removal   →  Tracking & diagnostic data"
     "  04   PowerCfg Registry   →  Power policy registry values"
     "  05   CPU Optimization    →  AC / DC processor settings"
-) -AccentColor $script:Colors.Yellow
+) -AccentColor $script:Color.WARN
 
-Write-RGB "    ⚠  Make sure you have a System Restore point." $script:Colors.Red
+Write-RGB "    ⚠  Make sure you have a System Restore point." $script:Color.FAIL
 Write-Host ""
 
 $confirm = Read-Host "    » Proceed with ALL optimizations? (Y/N)"
@@ -384,7 +369,7 @@ if ($confirm -ne "Y" -and $confirm -ne "y") {
 }
 
 Write-Host ""
-Write-RGB "    ▸  Applying all optimizations." $script:Colors.Cyan
+Write-RGB "    ▸  Applying all optimizations." $script:Color.INFO
 Write-Host ""
 
 # =============================================================================
@@ -518,7 +503,7 @@ Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [3]  SKIP      →  leave Windows Defender untouched"
     ""
     "  Tip: use RESTORE only after you previously ran DISABLE."
-) -AccentColor $script:Colors.Cyan
+) -AccentColor $script:Color.INFO
 
 $defChoice = Read-Host "    » Enter 1, 2 or 3"
 
@@ -526,7 +511,7 @@ switch ($defChoice) {
 
     "1" {
         Write-Host ""
-        Write-RGB "    ⚠  Disabling Defender removes real-time protection." $script:Colors.Red
+        Write-RGB "    ⚠  Disabling Defender removes real-time protection." $script:Color.FAIL
         $verify = Read-Host "    » Type 'YES' to confirm DISABLE"
         if ($verify -eq "YES") {
             Disable-DefenderProtection
@@ -574,7 +559,6 @@ Write-StepBanner -Step 2 -Total 5 -Title "Device Cleanup"
 $errorLog = "$env:TEMP\sigma_device_cleanup_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
 
-# --- 2a. Unknown devices (auto) ---
 Write-SubProgress -Activity "Device Cleanup" -Status "Searching for 'Unknown' status devices..." -PercentComplete 5
 $unknownDevices = @(Get-PnpDevice | Where-Object { $_.Status -eq 'Unknown' })
 
@@ -590,7 +574,6 @@ if ($unknownDevices.Count -eq 0) {
     }
 }
 
-# --- 2b. Ghost devices ---
 Write-SubProgress -Activity "Device Cleanup" -Status "Searching for non-present 'ghost' devices..." -PercentComplete 30
 $ghostDevices = @(Get-PnpDevice | Where-Object { $_.Present -eq $false })
 
@@ -602,9 +585,9 @@ if ($ghostDevices.Count -eq 0) {
     foreach ($dev in $ghostDevices) {
         $ghostBody += "  • $($dev.FriendlyName)  (Status: $($dev.Status))"
     }
-    Write-Panel -Title "GHOST DEVICES FOUND" -Body $ghostBody -AccentColor $script:Colors.Yellow
+    Write-Panel -Title "GHOST DEVICES FOUND" -Body $ghostBody -AccentColor $script:Color.WARN
 
-    Write-RGB "    ⚠  Removing ghost devices can break old configurations." $script:Colors.Red
+    Write-RGB "    ⚠  Removing ghost devices can break old configurations." $script:Color.FAIL
     $ghostConfirm = Read-Host "    » Proceed with ghost device removal? (Type 'YES' to confirm)"
 
     if ($ghostConfirm -eq "YES") {
@@ -620,7 +603,6 @@ if ($ghostDevices.Count -eq 0) {
     }
 }
 
-# --- 2c. Rescan for new hardware ---
 Write-SubProgress -Activity "Device Cleanup" -Status "Rescanning for hardware changes..." -PercentComplete 95
 pnputil /scan-devices 2>> $errorLog | Out-Null
 
@@ -849,31 +831,27 @@ $elapsed = $script:ScriptEnd - $script:ScriptStart
 $elapsedStr = '{0:hh\:mm\:ss}' -f $elapsed
 if ($elapsed.TotalHours -lt 1) { $elapsedStr = '{0:mm\:ss}' -f $elapsed }
 
-# Top border
 $topBar = "╔" + ("═" * $innerW) + "╗"
-Write-GradientLine -Text $topBar -Start $script:Colors.Green -End $script:Colors.Cyan
+Write-GradientLine -Text $topBar -StartColor $script:Color.OK -EndColor $script:Color.INFO
 
-# Title block
 Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 $titleTxt = "SIGMA PERFORMANCES"
 $padT = [Math]::Floor(($innerW - $titleTxt.Length) / 2)
 Write-Host ("  ║" + (" " * $padT)) -NoNewline -ForegroundColor DarkCyan
-Write-RGB $titleTxt $script:Colors.White -NoNewline
+Write-RGB $titleTxt $script:Color.TITLE -NoNewline
 Write-Host ((" " * ($innerW - $padT - $titleTxt.Length)) + "║") -ForegroundColor DarkCyan
 
 $subTxt = "All tasks complete"
 $padS = [Math]::Floor(($innerW - $subTxt.Length) / 2)
 Write-Host ("  ║" + (" " * $padS)) -NoNewline -ForegroundColor DarkCyan
-Write-RGB $subTxt $script:Colors.Gray -NoNewline
+Write-RGB $subTxt $script:Color.GRAY -NoNewline
 Write-Host ((" " * ($innerW - $padS - $subTxt.Length)) + "║") -ForegroundColor DarkCyan
 Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# Separator
 $sep = "╠" + ("═" * $innerW) + "╣"
-Write-GradientLine -Text $sep -Start $script:Colors.Green -End $script:Colors.Cyan
+Write-GradientLine -Text $sep -StartColor $script:Color.OK -EndColor $script:Color.INFO
 Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# --- Summary rows (FIXED: routes status column through Write-RGB) ------------
 function Write-SummaryRow {
     param([string]$Number, [string]$Name, [string]$Status, [int]$Width)
     $dotsLen = $Width - 19 - $Name.Length
@@ -881,33 +859,32 @@ function Write-SummaryRow {
     $dots = "·" * $dotsLen
 
     Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
-    Write-RGB $Number $script:Colors.Cyan -NoNewline
+    Write-RGB $Number $script:Color.INFO -NoNewline
     Write-Host "  $Name  " -NoNewline -ForegroundColor Gray
     Write-Host $dots -NoNewline -ForegroundColor DarkGray
     Write-Host "  " -NoNewline
-    Write-RGB "✓" $script:Colors.Green -NoNewline
+    Write-RGB "✓" $script:Color.OK -NoNewline
     Write-Host " " -NoNewline
-    Write-RGB $Status.PadRight(6) $script:Colors.Green -NoNewline
+    Write-RGB $Status.PadRight(6) $script:Color.OK -NoNewline
     Write-Host " ║" -ForegroundColor DarkCyan
 }
 
-Write-SummaryRow -Number "01" -Name "Windows Defender"        -Status "OK" -Width $innerW
-Write-SummaryRow -Number "02" -Name "Device Cleanup"          -Status "OK" -Width $innerW
-Write-SummaryRow -Number "03" -Name "Telemetry & Tracking"    -Status "OK" -Width $innerW
-Write-SummaryRow -Number "04" -Name "PowerCfg Registry"       -Status "OK" -Width $innerW
-Write-SummaryRow -Number "05" -Name "CPU Optimization"        -Status "OK" -Width $innerW
+Write-SummaryRow -Number "01" -Name "Windows Defender"     -Status "OK" -Width $innerW
+Write-SummaryRow -Number "02" -Name "Device Cleanup"       -Status "OK" -Width $innerW
+Write-SummaryRow -Number "03" -Name "Telemetry & Tracking" -Status "OK" -Width $innerW
+Write-SummaryRow -Number "04" -Name "PowerCfg Registry"    -Status "OK" -Width $innerW
+Write-SummaryRow -Number "05" -Name "CPU Optimization"     -Status "OK" -Width $innerW
 
 Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 $sep2 = "╠" + ("═" * $innerW) + "╣"
-Write-GradientLine -Text $sep2 -Start $script:Colors.Green -End $script:Colors.Cyan
+Write-GradientLine -Text $sep2 -StartColor $script:Color.OK -EndColor $script:Color.INFO
 Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# Timing / reboot
 $rowLabel1 = "Elapsed"
 $rowValue1 = $elapsedStr
 Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
 Write-Host $rowLabel1.PadRight(20) -NoNewline -ForegroundColor Gray
-Write-RGB $rowValue1 $script:Colors.White -NoNewline
+Write-RGB $rowValue1 $script:Color.TITLE -NoNewline
 $padR1 = $innerW - 2 - 20 - $rowValue1.Length
 Write-Host ((" " * $padR1) + " ║") -ForegroundColor DarkCyan
 
@@ -915,23 +892,23 @@ $rowLabel2 = "Reboot"
 $rowValue2 = "REQUIRED"
 Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
 Write-Host $rowLabel2.PadRight(20) -NoNewline -ForegroundColor Gray
-Write-RGB $rowValue2 $script:Colors.Yellow -NoNewline
+Write-RGB $rowValue2 $script:Color.WARN -NoNewline
 $padR2 = $innerW - 2 - 20 - $rowValue2.Length
 Write-Host ((" " * $padR2) + " ║") -ForegroundColor DarkCyan
 
 Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 $botBar = "╚" + ("═" * $innerW) + "╝"
-Write-GradientLine -Text $botBar -Start $script:Colors.Green -End $script:Colors.Cyan
+Write-GradientLine -Text $botBar -StartColor $script:Color.OK -EndColor $script:Color.INFO
 Write-Host ""
 
-Write-RGB "    I hope you created a restore point." $script:Colors.Purple
-Write-RGB "    Have a good day."                     $script:Colors.Cyan
+Write-RGB "    I hope you created a restore point." $script:Color.ACCENT
+Write-RGB "    Have a good day."                    $script:Color.INFO
 Write-Host ""
 
 # =============================================================================
 # REBOOT PROMPT
 # =============================================================================
-Write-Rule -Label "REBOOT" -Color $script:Colors.Purple
+Write-Rule -Label "REBOOT" -Color $script:Color.ACCENT
 $rebootChoice = Read-Host "    » Press 'R' to reboot now, or 'Q' to quit"
 
 if ($rebootChoice -eq "R" -or $rebootChoice -eq "r") {
