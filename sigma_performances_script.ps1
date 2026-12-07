@@ -21,11 +21,24 @@ $script:ScriptStart = Get-Date
 # VISUAL ENGINE  —  presentation only, zero logic impact
 # =============================================================================
 
-$script:TermWidth = 80
+# ── terminal width detection ─────────────────────────────────────────────────
+$script:ActualTermWidth = 100
 try {
-    $w = $Host.UI.RawUI.WindowSize.Width
-    if ($w -ge 60) { $script:TermWidth = [Math]::Min([int]$w, 100) }
-} catch { }
+    $w = [Console]::WindowWidth
+    if ($w -lt 20) { $w = $Host.UI.RawUI.WindowSize.Width }
+    if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
+} catch {
+    try {
+        $w = $Host.UI.RawUI.WindowSize.Width
+        if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
+    } catch { }
+}
+# Content width: hard-cap at 110 so the box doesn't stretch on ultra-wide screens
+$script:ContentWidth = [Math]::Min($script:ActualTermWidth - 4, 110)
+if ($script:ContentWidth -lt 30) {
+    $script:ContentWidth = [Math]::Max(20, $script:ActualTermWidth - 2)
+}
+$script:TermWidth = $script:ContentWidth   # backward compat
 
 $script:UseAnsi = (-not $env:NO_COLOR) -and (-not [Console]::IsOutputRedirected)
 $script:TrueColor = $script:UseAnsi -and (
@@ -130,10 +143,10 @@ function Write-GradientLine {
     }
 }
 
-# --- Structural primitives ---------------------------------------------------
+# --- Structural primitives (FIXED — every row = ContentWidth) ---------------
 function Write-Rule {
     param([string]$Label = "", [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan)
-    $w = $script:TermWidth - 4
+    $w = $script:ContentWidth
     if ($Label) {
         $labelPart = "  $Label  "
         $rem = $w - $labelPart.Length
@@ -144,7 +157,9 @@ function Write-Rule {
     } else {
         $line = "─" * $w
     }
-    Write-GradientLine -Text $line -StartColor $Color -EndColor $script:Color.ACCENT
+    $leftMargin = [Math]::Max(2, [Math]::Floor(($script:ActualTermWidth - $w) / 2))
+    Write-GradientLine -Text $line -StartColor $Color -EndColor $script:Color.ACCENT `
+                       -Indent (" " * $leftMargin)
 }
 
 function Write-Panel {
@@ -153,24 +168,36 @@ function Write-Panel {
         [string[]]$Body,
         [System.ConsoleColor]$AccentColor = [System.ConsoleColor]::Cyan
     )
-    $w = $script:TermWidth - 4
-    $top = "╭" + ("─" * ($w - 2)) + "╮"
-    $bot = "╰" + ("─" * ($w - 2)) + "╯"
+
+    $outerW = $script:ContentWidth          # total visible width of the box
+    $innerW = $outerW - 2                   # chars between ╭ … ╮
+    $leftMargin = [Math]::Max(2, [Math]::Floor(($script:ActualTermWidth - $outerW) / 2))
+    $indent = " " * $leftMargin
+
+    $top = "╭" + ("─" * $innerW) + "╮"
+    $div = "├" + ("─" * $innerW) + "┤"
+    $bot = "╰" + ("─" * $innerW) + "╯"
+
     Write-Host ""
-    Write-GradientLine -Text $top -StartColor $AccentColor -EndColor $script:Color.ACCENT
+    Write-GradientLine -Text $top -StartColor $AccentColor -EndColor $script:Color.ACCENT -Indent $indent
+
     if ($Title) {
-        $pad = [Math]::Floor(($w - 4 - $Title.Length) / 2)
-        if ($pad -lt 0) { $pad = 0 }
-        $titleLine = "│" + (" " * $pad) + $Title + (" " * ($w - 4 - $pad - $Title.Length)) + " │"
-        Write-RGB -Text ("  " + $titleLine) -Color $script:Color.TITLE
-        $div = "├" + ("─" * ($w - 2)) + "┤"
-        Write-GradientLine -Text $div -StartColor $AccentColor -EndColor $script:Color.ACCENT
+        $titleSpace = $innerW - 2
+        $pad      = [Math]::Max(0, [Math]::Floor(($titleSpace - $Title.Length) / 2))
+        $rightPad = [Math]::Max(0, $titleSpace - $pad - $Title.Length)
+        $titleLine = "│ " + (" " * $pad) + $Title + (" " * $rightPad) + " │"
+        Write-RGB -Text ($indent + $titleLine) -Color $script:Color.TITLE
+        Write-GradientLine -Text $div -StartColor $AccentColor -EndColor $script:Color.ACCENT -Indent $indent
     }
+
     foreach ($line in $Body) {
-        $padded = "│  " + $line.PadRight($w - 4) + " │"
-        Write-Host ("  " + $padded) -ForegroundColor Gray
+        $contentW = $innerW - 3
+        $safe = if ($line.Length -gt $contentW) { $line.Substring(0, $contentW) } else { $line }
+        $padded = "│  " + $safe.PadRight($contentW) + " │"
+        Write-Host ($indent + $padded) -ForegroundColor Gray
     }
-    Write-GradientLine -Text $bot -StartColor $AccentColor -EndColor $script:Color.ACCENT
+
+    Write-GradientLine -Text $bot -StartColor $AccentColor -EndColor $script:Color.ACCENT -Indent $indent
     Write-Host ""
 }
 
@@ -234,7 +261,7 @@ function Show-Splash {
         $g = [int]($srgb[1] + ($ergb[1] - $srgb[1]) * $t)
         $b = [int]($srgb[2] + ($ergb[2] - $srgb[2]) * $t)
 
-        $pad = [Math]::Max(0, [int](($script:TermWidth - $logo[$i].Length) / 2))
+        $pad = [Math]::Max(0, [int](($script:ActualTermWidth - $logo[$i].Length) / 2))
         $lineText = (" " * $pad) + $logo[$i]
 
         if ($script:TrueColor) {
@@ -248,7 +275,7 @@ function Show-Splash {
     Write-Host ""
 
     $sub = "P E R F O R M A N C E S"
-    $pad = [Math]::Max(0, [int](($script:TermWidth - $sub.Length) / 2))
+    $pad = [Math]::Max(0, [int](($script:ActualTermWidth - $sub.Length) / 2))
     Write-Host (" " * $pad) -NoNewline
     foreach ($c in $sub.ToCharArray()) {
         Write-Host $c -ForegroundColor White -NoNewline
@@ -257,7 +284,7 @@ function Show-Splash {
     Write-Host ""
     Write-Host ""
     $tag = "All-in-One Windows Optimization Suite"
-    $pad = [Math]::Max(0, [int](($script:TermWidth - $tag.Length) / 2))
+    $pad = [Math]::Max(0, [int](($script:ActualTermWidth - $tag.Length) / 2))
     Write-Host ((" " * $pad) + $tag) -ForegroundColor DarkGray
     Write-Host ""
     Start-Sleep -Milliseconds 200
@@ -369,7 +396,7 @@ if ($confirm -ne "Y" -and $confirm -ne "y") {
 }
 
 Write-Host ""
-Write-RGB "    ▸  Applying all optimizations." $script:Color.INFO
+Write-RGB "    ▶  Applying all optimizations." $script:Color.INFO
 Write-Host ""
 
 # =============================================================================
@@ -819,46 +846,56 @@ Write-OverallProgress -Status "CPU Optimization complete" -SubPercent 100
 Write-ResultOK "CPU Optimization"
 
 # =============================================================================
-# FINAL SUMMARY
+# FINAL SUMMARY (FIXED — every row is exactly ContentWidth, centered)
 # =============================================================================
 Reset-AllProgress
 Start-Sleep -Milliseconds 200
 Write-Host ""
 
-$innerW = $script:TermWidth - 6
+$innerW     = $script:ContentWidth - 2
+$leftMargin = [Math]::Max(2, [Math]::Floor(($script:ActualTermWidth - $script:ContentWidth) / 2))
+$indent     = " " * $leftMargin
+
 $script:ScriptEnd = Get-Date
 $elapsed = $script:ScriptEnd - $script:ScriptStart
 $elapsedStr = '{0:hh\:mm\:ss}' -f $elapsed
 if ($elapsed.TotalHours -lt 1) { $elapsedStr = '{0:mm\:ss}' -f $elapsed }
 
+# ── top border ───────────────────────────────────────────────────────────────
 $topBar = "╔" + ("═" * $innerW) + "╗"
-Write-GradientLine -Text $topBar -StartColor $script:Color.OK -EndColor $script:Color.INFO
+Write-GradientLine -Text $topBar -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 
-Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+
+# ── title ────────────────────────────────────────────────────────────────────
 $titleTxt = "SIGMA PERFORMANCES"
-$padT = [Math]::Floor(($innerW - $titleTxt.Length) / 2)
-Write-Host ("  ║" + (" " * $padT)) -NoNewline -ForegroundColor DarkCyan
+$padT = [Math]::Max(0, [Math]::Floor(($innerW - $titleTxt.Length) / 2))
+Write-Host ($indent + "║" + (" " * $padT)) -NoNewline -ForegroundColor DarkCyan
 Write-RGB $titleTxt $script:Color.TITLE -NoNewline
 Write-Host ((" " * ($innerW - $padT - $titleTxt.Length)) + "║") -ForegroundColor DarkCyan
 
+# ── subtitle ─────────────────────────────────────────────────────────────────
 $subTxt = "All tasks complete"
-$padS = [Math]::Floor(($innerW - $subTxt.Length) / 2)
-Write-Host ("  ║" + (" " * $padS)) -NoNewline -ForegroundColor DarkCyan
+$padS = [Math]::Max(0, [Math]::Floor(($innerW - $subTxt.Length) / 2))
+Write-Host ($indent + "║" + (" " * $padS)) -NoNewline -ForegroundColor DarkCyan
 Write-RGB $subTxt $script:Color.GRAY -NoNewline
 Write-Host ((" " * ($innerW - $padS - $subTxt.Length)) + "║") -ForegroundColor DarkCyan
-Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
+Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+
+# ── divider ──────────────────────────────────────────────────────────────────
 $sep = "╠" + ("═" * $innerW) + "╣"
-Write-GradientLine -Text $sep -StartColor $script:Color.OK -EndColor $script:Color.INFO
-Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+Write-GradientLine -Text $sep -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
+Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
+# ── result rows ──────────────────────────────────────────────────────────────
 function Write-SummaryRow {
     param([string]$Number, [string]$Name, [string]$Status, [int]$Width)
     $dotsLen = $Width - 19 - $Name.Length
     if ($dotsLen -lt 3) { $dotsLen = 3 }
     $dots = "·" * $dotsLen
 
-    Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
+    Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
     Write-RGB $Number $script:Color.INFO -NoNewline
     Write-Host "  $Name  " -NoNewline -ForegroundColor Gray
     Write-Host $dots -NoNewline -ForegroundColor DarkGray
@@ -875,30 +912,38 @@ Write-SummaryRow -Number "03" -Name "Telemetry & Tracking" -Status "OK" -Width $
 Write-SummaryRow -Number "04" -Name "PowerCfg Registry"    -Status "OK" -Width $innerW
 Write-SummaryRow -Number "05" -Name "CPU Optimization"     -Status "OK" -Width $innerW
 
-Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
-$sep2 = "╠" + ("═" * $innerW) + "╣"
-Write-GradientLine -Text $sep2 -StartColor $script:Color.OK -EndColor $script:Color.INFO
-Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
+# ── divider ──────────────────────────────────────────────────────────────────
+$sep2 = "╠" + ("═" * $innerW) + "╣"
+Write-GradientLine -Text $sep2 -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
+Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+
+# ── elapsed ──────────────────────────────────────────────────────────────────
 $rowLabel1 = "Elapsed"
 $rowValue1 = $elapsedStr
-Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
+Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
 Write-Host $rowLabel1.PadRight(20) -NoNewline -ForegroundColor Gray
 Write-RGB $rowValue1 $script:Color.TITLE -NoNewline
-$padR1 = $innerW - 2 - 20 - $rowValue1.Length
+$padR1 = $innerW - 23 - $rowValue1.Length
+if ($padR1 -lt 0) { $padR1 = 0 }
 Write-Host ((" " * $padR1) + " ║") -ForegroundColor DarkCyan
 
+# ── reboot ───────────────────────────────────────────────────────────────────
 $rowLabel2 = "Reboot"
 $rowValue2 = "REQUIRED"
-Write-Host "  ║  " -NoNewline -ForegroundColor DarkCyan
+Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
 Write-Host $rowLabel2.PadRight(20) -NoNewline -ForegroundColor Gray
 Write-RGB $rowValue2 $script:Color.WARN -NoNewline
-$padR2 = $innerW - 2 - 20 - $rowValue2.Length
+$padR2 = $innerW - 23 - $rowValue2.Length
+if ($padR2 -lt 0) { $padR2 = 0 }
 Write-Host ((" " * $padR2) + " ║") -ForegroundColor DarkCyan
 
-Write-Host ("  ║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
+
+# ── bottom border ────────────────────────────────────────────────────────────
 $botBar = "╚" + ("═" * $innerW) + "╝"
-Write-GradientLine -Text $botBar -StartColor $script:Color.OK -EndColor $script:Color.INFO
+Write-GradientLine -Text $botBar -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 Write-Host ""
 
 Write-RGB "    I hope you created a restore point." $script:Color.ACCENT
