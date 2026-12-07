@@ -21,24 +21,41 @@ $script:ScriptStart = Get-Date
 # VISUAL ENGINE  —  presentation only, zero logic impact
 # =============================================================================
 
-# ── terminal width detection ─────────────────────────────────────────────────
+# ── terminal size: initialised here, refreshed on every draw ─────────────────
 $script:ActualTermWidth = 100
-try {
-    $w = [Console]::WindowWidth
-    if ($w -lt 20) { $w = $Host.UI.RawUI.WindowSize.Width }
-    if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
-} catch {
+$script:ContentWidth    = 80
+$script:TermWidth       = 80
+
+function Refresh-TerminalSize {
     try {
-        $w = $Host.UI.RawUI.WindowSize.Width
+        $w = [Console]::WindowWidth
+        if ($w -lt 20) { $w = $Host.UI.RawUI.WindowSize.Width }
         if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
-    } catch { }
+    } catch {
+        try {
+            $w = $Host.UI.RawUI.WindowSize.Width
+            if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
+        } catch { }
+    }
+    # Leave >= 6 chars of right-hand breathing room so a scrollbar / off-by-one
+    # column can never push the trailing border character onto a new line.
+    $script:ContentWidth = [Math]::Min($script:ActualTermWidth - 6, 110)
+    if ($script:ContentWidth -lt 30) {
+        $script:ContentWidth = [Math]::Max(20, $script:ActualTermWidth - 4)
+    }
+    $script:TermWidth = $script:ContentWidth
 }
-# Content width: hard-cap at 110 so the box doesn't stretch on ultra-wide screens
-$script:ContentWidth = [Math]::Min($script:ActualTermWidth - 4, 110)
-if ($script:ContentWidth -lt 30) {
-    $script:ContentWidth = [Math]::Max(20, $script:ActualTermWidth - 2)
+
+function Get-CenteredMargin {
+    param([int]$BoxWidth)
+    $usable = $script:ActualTermWidth - $BoxWidth
+    if ($usable -le 4) { return 2 }
+    $centered = [int][Math]::Floor($usable / 2)
+    $maxLeft  = $usable - 2
+    return [Math]::Max(2, [Math]::Min($centered, $maxLeft))
 }
-$script:TermWidth = $script:ContentWidth   # backward compat
+
+Refresh-TerminalSize
 
 $script:UseAnsi = (-not $env:NO_COLOR) -and (-not [Console]::IsOutputRedirected)
 $script:TrueColor = $script:UseAnsi -and (
@@ -146,6 +163,7 @@ function Write-GradientLine {
 # --- Structural primitives (FIXED — every row = ContentWidth) ---------------
 function Write-Rule {
     param([string]$Label = "", [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan)
+    Refresh-TerminalSize
     $w = $script:ContentWidth
     if ($Label) {
         $labelPart = "  $Label  "
@@ -157,7 +175,7 @@ function Write-Rule {
     } else {
         $line = "─" * $w
     }
-    $leftMargin = [Math]::Max(2, [Math]::Floor(($script:ActualTermWidth - $w) / 2))
+    $leftMargin = Get-CenteredMargin -BoxWidth $w
     Write-GradientLine -Text $line -StartColor $Color -EndColor $script:Color.ACCENT `
                        -Indent (" " * $leftMargin)
 }
@@ -169,9 +187,10 @@ function Write-Panel {
         [System.ConsoleColor]$AccentColor = [System.ConsoleColor]::Cyan
     )
 
+    Refresh-TerminalSize
     $outerW = $script:ContentWidth          # total visible width of the box
     $innerW = $outerW - 2                   # chars between ╭ … ╮
-    $leftMargin = [Math]::Max(2, [Math]::Floor(($script:ActualTermWidth - $outerW) / 2))
+    $leftMargin = Get-CenteredMargin -BoxWidth $outerW
     $indent = " " * $leftMargin
 
     $top = "╭" + ("─" * $innerW) + "╮"
@@ -204,6 +223,7 @@ function Write-Panel {
 function Write-StepBanner {
     param([int]$Step, [int]$Total, [string]$Title)
     Reset-AllProgress
+    Refresh-TerminalSize
     if ($env:WT_SESSION -or $Host.Name -eq "ConsoleHost") {
         try { $Host.UI.RawUI.WindowTitle = "SIGMA PERFORMANCES  ·  Step $Step/$Total  ·  $Title" } catch { }
     }
@@ -521,18 +541,29 @@ function Restore-DefenderProtection {
 }
 
 Reset-AllProgress
-Clear-Host
-Write-StepBanner -Step 1 -Total 5 -Title "Windows Defender"
 
-Write-Panel -Title "CHOOSE ACTION" -Body @(
-    "  [1]  DISABLE   →  write policy DWORDs = 1, stop Defender services"
-    "  [2]  RESTORE   →  delete the DWORD values added by this script"
-    "  [3]  SKIP      →  leave Windows Defender untouched"
-    ""
-    "  Tip: use RESTORE only after you previously ran DISABLE."
-) -AccentColor $script:Color.INFO
+# ── CHOOSE ACTION menu — re-renders on every input attempt so a mid-menu
+#    resize (e.g. toggle fullscreen) is corrected as soon as the user types
+#    anything, and the final rendered panel is always correctly sized.
+while ($true) {
+    Clear-Host
+    Write-StepBanner -Step 1 -Total 5 -Title "Windows Defender"
 
-$defChoice = Read-Host "    » Enter 1, 2 or 3"
+    Write-Panel -Title "CHOOSE ACTION" -Body @(
+        "  [1]  DISABLE   →  write policy DWORDs = 1, stop Defender services"
+        "  [2]  RESTORE   →  delete the DWORD values added by this script"
+        "  [3]  SKIP      →  leave Windows Defender untouched"
+        ""
+        "  Tip: use RESTORE only after you previously ran DISABLE."
+    ) -AccentColor $script:Color.INFO
+
+    $defChoice = (Read-Host "    » Enter 1, 2 or 3").Trim()
+    if ($defChoice -in @("1","2","3")) { break }
+
+    Write-Host ""
+    Write-ResultWarn "Invalid choice — try 1, 2 or 3."
+    Start-Sleep -Seconds 1
+}
 
 switch ($defChoice) {
 
@@ -852,8 +883,9 @@ Reset-AllProgress
 Start-Sleep -Milliseconds 200
 Write-Host ""
 
+Refresh-TerminalSize
 $innerW     = $script:ContentWidth - 2
-$leftMargin = [Math]::Max(2, [Math]::Floor(($script:ActualTermWidth - $script:ContentWidth) / 2))
+$leftMargin = Get-CenteredMargin -BoxWidth $script:ContentWidth
 $indent     = " " * $leftMargin
 
 $script:ScriptEnd = Get-Date
