@@ -6,15 +6,16 @@
 # Order:
 #   1. Windows Defender  -> DISABLE or RESTORE (menu choice)
 #   2. Windows Update    -> DISABLE or RESTORE (menu choice)
-#   3. Device Cleanup    (Unknown + Ghost devices)
-#   4. Telemetry Removal
-#   5. PowerCfg Registry
-#   6. CPU Optimization  (AC / DC)
+#   3. Search History    -> DISABLE or RESTORE (menu choice)
+#   4. Device Cleanup    (Unknown + Ghost devices)
+#   5. Telemetry Removal
+#   6. PowerCfg Registry
+#   7. CPU Optimization  (AC / DC)
 #
 # Single 'Y' confirmation at start. Reboot prompt at end.
 # =============================================================================
 
-$script:TotalSteps  = 6
+$script:TotalSteps  = 7
 $script:CurrentStep = 0
 $script:ScriptStart = Get-Date
 
@@ -369,10 +370,11 @@ Show-BootSequence
 Write-Panel -Title "THIS SCRIPT APPLIES" -Body @(
     "  01   Windows Defender    →  Disable OR Restore"
     "  02   Windows Update      →  Disable OR Restore"
-    "  03   Device Cleanup      →  Unknown + Ghost devices"
-    "  04   Telemetry Removal   →  Tracking & diagnostic data"
-    "  05   PowerCfg Registry   →  Power policy registry values"
-    "  06   CPU Optimization    →  AC / DC processor settings"
+    "  03   Search History      →  Disable OR Restore"
+    "  04   Device Cleanup      →  Unknown + Ghost devices"
+    "  05   Telemetry Removal   →  Tracking & diagnostic data"
+    "  06   PowerCfg Registry   →  Power policy registry values"
+    "  07   CPU Optimization    →  AC / DC processor settings"
 ) -AccentColor $script:Color.WARN
 
 Write-RGB "    ⚠  Make sure you have a System Restore point." $script:Color.FAIL
@@ -512,7 +514,7 @@ function Restore-DefenderProtection {
 
 Reset-AllProgress
 Clear-Host
-Write-StepBanner -Step 1 -Total 6 -Title "Windows Defender"
+Write-StepBanner -Step 1 -Total 7 -Title "Windows Defender"
 
 Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [1]  DISABLE   →  write policy DWORDs = 1, stop Defender services"
@@ -617,7 +619,7 @@ function Restore-AutomaticWindowsUpdate {
 
 Reset-AllProgress
 Clear-Host
-Write-StepBanner -Step 2 -Total 6 -Title "Windows Update"
+Write-StepBanner -Step 2 -Total 7 -Title "Windows Update"
 
 Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [1]  DISABLE   →  block automatic scans / downloads / installs / restarts"
@@ -673,11 +675,118 @@ Complete-SubProgress -Activity "Windows Update"
 Write-OverallProgress -Status "Windows Update step complete" -SubPercent 100
 
 # =============================================================================
-# STEP 3 — REMOVE UNKNOWN + GHOST DEVICES
+# STEP 3 — SEARCH HISTORY
 # =============================================================================
 $script:CurrentStep = 3
+Write-OverallProgress -Status "Search History" -SubPercent 0
+
+$errorLog = "$env:TEMP\sigma_search_history_errors.log"
+if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
+
+function Disable-SearchHistory {
+    $searchPolicy = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+    $searchHistoryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search\History'
+
+    Write-SubProgress -Activity "Search History Disable" -Status "Setting DisableSearchHistory policy..." -PercentComplete 20
+    # Documented value: HKCU\SOFTWARE\Policies\Microsoft\Windows\Explorer\DisableSearchHistory = 1
+    Set-RegDword -Path $searchPolicy -Name 'DisableSearchHistory' -Value 1
+
+    Write-SubProgress -Activity "Search History Disable" -Status "Clearing existing search history..." -PercentComplete 55
+    try {
+        if (Test-Path $searchHistoryKey) {
+            Remove-Item -Path $searchHistoryKey -Recurse -Force -ErrorAction Stop
+        }
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "ClearHistory : $($_.Exception.Message)"
+    }
+
+    Write-SubProgress -Activity "Search History Disable" -Status "Restarting Windows Search service..." -PercentComplete 85
+    try {
+        Restart-Service -Name 'WSearch' -Force -ErrorAction SilentlyContinue 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "WSearch restart : $($_.Exception.Message)"
+    }
+}
+
+function Restore-SearchHistory {
+    $searchPolicy = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+
+    Write-SubProgress -Activity "Search History Restore" -Status "Removing DisableSearchHistory policy..." -PercentComplete 40
+    Remove-RegValue -Path $searchPolicy -Name 'DisableSearchHistory'
+
+    Write-SubProgress -Activity "Search History Restore" -Status "Restarting Windows Search service..." -PercentComplete 85
+    try {
+        Restart-Service -Name 'WSearch' -Force -ErrorAction SilentlyContinue 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "WSearch restart : $($_.Exception.Message)"
+    }
+}
+
+Reset-AllProgress
+Clear-Host
+Write-StepBanner -Step 3 -Total 7 -Title "Search History"
+
+Write-Panel -Title "CHOOSE ACTION" -Body @(
+    "  [1]  DISABLE   →  stop storing search history + clear existing entries"
+    "  [2]  RESTORE   →  remove the policy and re-enable search history"
+    "  [3]  SKIP      →  leave search history untouched"
+    ""
+    "  Affects: Windows Search pane, File Explorer search box, recent searches."
+) -AccentColor $script:Color.INFO
+
+$shChoice = Read-Host "    » Enter 1, 2 or 3"
+
+switch ($shChoice) {
+
+    "1" {
+        Write-Host ""
+        Write-RGB "    ⚠  Existing search history will be permanently deleted." $script:Color.FAIL
+        $verify = Read-Host "    » Type 'YES' to confirm DISABLE"
+        if ($verify -eq "YES") {
+            Disable-SearchHistory
+            Write-ResultOK "Search History — storage DISABLED, existing history cleared"
+        } else {
+            Write-ResultSkip "Search history disable — no confirmation provided"
+        }
+    }
+
+    "2" {
+        Write-Host ""
+        Write-ResultInfo "Removing DisableSearchHistory policy..."
+        Restore-SearchHistory
+        Write-ResultOK "Search History — RESTORED to default"
+    }
+
+    "3" {
+        Write-ResultSkip "Search History — skipped"
+    }
+
+    default {
+        Write-ResultSkip "Invalid choice — Search History step skipped"
+    }
+}
+
+if (Test-Path $errorLog) {
+    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
+    if ($errorCount -gt 0) {
+        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
+    } else {
+        Remove-Item $errorLog -Force
+    }
+}
+
+Complete-SubProgress -Activity "Search History"
+Write-OverallProgress -Status "Search History step complete" -SubPercent 100
+
+# =============================================================================
+# STEP 4 — REMOVE UNKNOWN + GHOST DEVICES
+# =============================================================================
+$script:CurrentStep = 4
 Write-OverallProgress -Status "Device Cleanup" -SubPercent 0
-Write-StepBanner -Step 3 -Total 6 -Title "Device Cleanup"
+Write-StepBanner -Step 4 -Total 7 -Title "Device Cleanup"
 
 $errorLog = "$env:TEMP\sigma_device_cleanup_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -743,11 +852,11 @@ Write-OverallProgress -Status "Device Cleanup complete" -SubPercent 100
 Write-ResultOK "Device Cleanup"
 
 # =============================================================================
-# STEP 4 — TELEMETRY & TRACKING REMOVAL
+# STEP 5 — TELEMETRY & TRACKING REMOVAL
 # =============================================================================
-$script:CurrentStep = 4
+$script:CurrentStep = 5
 Write-OverallProgress -Status "Telemetry & Tracking Removal" -SubPercent 0
-Write-StepBanner -Step 4 -Total 6 -Title "Telemetry & Tracking Removal"
+Write-StepBanner -Step 5 -Total 7 -Title "Telemetry & Tracking Removal"
 
 $errorLog = "$env:TEMP\sigma_privacy_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -817,11 +926,11 @@ Write-OverallProgress -Status "Telemetry Removal complete" -SubPercent 100
 Write-ResultOK "Telemetry & Tracking Removal"
 
 # =============================================================================
-# STEP 5 — POWERCfg REGISTRY ONLY
+# STEP 6 — POWERCfg REGISTRY ONLY
 # =============================================================================
-$script:CurrentStep = 5
+$script:CurrentStep = 6
 Write-OverallProgress -Status "PowerCfg Registry" -SubPercent 0
-Write-StepBanner -Step 5 -Total 6 -Title "PowerCfg Registry"
+Write-StepBanner -Step 6 -Total 7 -Title "PowerCfg Registry"
 
 $errorLog = "$env:TEMP\sigma_powercfg_registry_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -875,11 +984,11 @@ Write-OverallProgress -Status "PowerCfg Registry complete" -SubPercent 100
 Write-ResultOK "PowerCfg Registry"
 
 # =============================================================================
-# STEP 6 — CPU OPTIMIZATION (AC / DC)
+# STEP 7 — CPU OPTIMIZATION (AC / DC)
 # =============================================================================
-$script:CurrentStep = 6
+$script:CurrentStep = 7
 Write-OverallProgress -Status "CPU Optimization" -SubPercent 0
-Write-StepBanner -Step 6 -Total 6 -Title "CPU Optimization (AC / DC)"
+Write-StepBanner -Step 7 -Total 7 -Title "CPU Optimization (AC / DC)"
 
 $errorLog = "$env:TEMP\sigma_optimization_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -999,10 +1108,11 @@ function Write-SummaryRow {
 
 Write-SummaryRow -Number "01" -Name "Windows Defender"     -Status "OK" -Width $innerW
 Write-SummaryRow -Number "02" -Name "Windows Update"       -Status "OK" -Width $innerW
-Write-SummaryRow -Number "03" -Name "Device Cleanup"       -Status "OK" -Width $innerW
-Write-SummaryRow -Number "04" -Name "Telemetry & Tracking" -Status "OK" -Width $innerW
-Write-SummaryRow -Number "05" -Name "PowerCfg Registry"    -Status "OK" -Width $innerW
-Write-SummaryRow -Number "06" -Name "CPU Optimization"     -Status "OK" -Width $innerW
+Write-SummaryRow -Number "03" -Name "Search History"       -Status "OK" -Width $innerW
+Write-SummaryRow -Number "04" -Name "Device Cleanup"       -Status "OK" -Width $innerW
+Write-SummaryRow -Number "05" -Name "Telemetry & Tracking" -Status "OK" -Width $innerW
+Write-SummaryRow -Number "06" -Name "PowerCfg Registry"    -Status "OK" -Width $innerW
+Write-SummaryRow -Number "07" -Name "CPU Optimization"     -Status "OK" -Width $innerW
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
