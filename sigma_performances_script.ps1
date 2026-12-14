@@ -684,37 +684,103 @@ $errorLog = "$env:TEMP\sigma_search_history_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
 
 function Disable-SearchHistory {
-    $searchPolicy = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
-    $searchHistoryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search\History'
+    $searchPolicy   = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+    $searchSettings = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings'
 
-    Write-SubProgress -Activity "Search History Disable" -Status "Setting DisableSearchHistory policy..." -PercentComplete 20
+    Write-SubProgress -Activity "Search History Disable" -Status "Setting DisableSearchHistory policy..." -PercentComplete 8
     # Documented value: HKCU\SOFTWARE\Policies\Microsoft\Windows\Explorer\DisableSearchHistory = 1
     Set-RegDword -Path $searchPolicy -Name 'DisableSearchHistory' -Value 1
 
-    Write-SubProgress -Activity "Search History Disable" -Status "Clearing existing search history..." -PercentComplete 55
+    Write-SubProgress -Activity "Search History Disable" -Status "Disabling search history in Settings..." -PercentComplete 15
+    Set-RegDword -Path $searchSettings -Name 'IsDeviceSearchHistoryEnabled' -Value 0
+    Set-RegDword -Path $searchSettings -Name 'IsMSASearchHistoryEnabled'  -Value 0
+
+    Write-SubProgress -Activity "Search History Disable" -Status "Stopping Windows Search service..." -PercentComplete 25
     try {
-        if (Test-Path $searchHistoryKey) {
-            Remove-Item -Path $searchHistoryKey -Recurse -Force -ErrorAction Stop
-        }
+        Stop-Service -Name 'WSearch' -Force -ErrorAction SilentlyContinue 2>> $errorLog
+        Start-Sleep -Milliseconds 800
     }
     catch {
-        Add-Content -Path $errorLog -Value "ClearHistory : $($_.Exception.Message)"
+        Add-Content -Path $errorLog -Value "WSearch stop : $($_.Exception.Message)"
     }
 
-    Write-SubProgress -Activity "Search History Disable" -Status "Restarting Windows Search service..." -PercentComplete 85
+    Write-SubProgress -Activity "Search History Disable" -Status "Clearing registry search history..." -PercentComplete 45
+    $historyKeys = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search\History',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search\RecentApps',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search\JumplistData',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\SearchHistory',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths'
+    )
+    foreach ($key in $historyKeys) {
+        try {
+            if (Test-Path $key) {
+                Remove-Item -Path $key -Recurse -Force -ErrorAction Stop
+            }
+        }
+        catch {
+            Add-Content -Path $errorLog -Value "ClearKey($key) : $($_.Exception.Message)"
+        }
+    }
+
+    Write-SubProgress -Activity "Search History Disable" -Status "Clearing File Explorer search database..." -PercentComplete 60
+    $explorerFiles = @(
+        "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\search.db",
+        "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\search.db-wal",
+        "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\search.db-shm"
+    )
+    foreach ($file in $explorerFiles) {
+        try {
+            if (Test-Path $file) {
+                Remove-Item -Path $file -Force -ErrorAction Stop
+            }
+        }
+        catch {
+            Add-Content -Path $errorLog -Value "ClearFile($file) : $($_.Exception.Message)"
+        }
+    }
+
+    Write-SubProgress -Activity "Search History Disable" -Status "Clearing Search package history..." -PercentComplete 75
+    $searchPkgRoots = @(
+        "$env:LOCALAPPDATA\Packages\Microsoft.Windows.Search_cw5n1h2txyewy\LocalState",
+        "$env:LOCALAPPDATA\Packages\Microsoft.Windows.Cortana_cw5n1h2txyewy\LocalState"
+    )
+    foreach ($root in $searchPkgRoots) {
+        if (-not (Test-Path $root)) { continue }
+        try {
+            Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '(?i)search.*history|history.*search|searchhistory|recent.*search' } |
+                ForEach-Object {
+                    try {
+                        Remove-Item -Path $_.FullName -Force -ErrorAction Stop
+                    }
+                    catch {
+                        Add-Content -Path $errorLog -Value "ClearPkgFile($($_.FullName)) : $($_.Exception.Message)"
+                    }
+                }
+        }
+        catch {
+            Add-Content -Path $errorLog -Value "ClearPkgRoot($root) : $($_.Exception.Message)"
+        }
+    }
+
+    Write-SubProgress -Activity "Search History Disable" -Status "Restarting Windows Search service..." -PercentComplete 92
     try {
-        Restart-Service -Name 'WSearch' -Force -ErrorAction SilentlyContinue 2>> $errorLog
+        Start-Service -Name 'WSearch' -ErrorAction SilentlyContinue 2>> $errorLog
     }
     catch {
-        Add-Content -Path $errorLog -Value "WSearch restart : $($_.Exception.Message)"
+        Add-Content -Path $errorLog -Value "WSearch start : $($_.Exception.Message)"
     }
 }
 
 function Restore-SearchHistory {
-    $searchPolicy = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+    $searchPolicy   = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+    $searchSettings = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings'
 
-    Write-SubProgress -Activity "Search History Restore" -Status "Removing DisableSearchHistory policy..." -PercentComplete 40
-    Remove-RegValue -Path $searchPolicy -Name 'DisableSearchHistory'
+    Write-SubProgress -Activity "Search History Restore" -Status "Removing DisableSearchHistory policy..." -PercentComplete 35
+    Remove-RegValue -Path $searchPolicy   -Name 'DisableSearchHistory'
+    Remove-RegValue -Path $searchSettings -Name 'IsDeviceSearchHistoryEnabled'
+    Remove-RegValue -Path $searchSettings -Name 'IsMSASearchHistoryEnabled'
 
     Write-SubProgress -Activity "Search History Restore" -Status "Restarting Windows Search service..." -PercentComplete 85
     try {
@@ -734,7 +800,8 @@ Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [2]  RESTORE   →  remove the policy and re-enable search history"
     "  [3]  SKIP      →  leave search history untouched"
     ""
-    "  Affects: Windows Search pane, File Explorer search box, recent searches."
+    "  Affects: Windows Search pane, File Explorer search box, recent searches,"
+    "  typed paths, File Explorer search DB, Windows Search package history."
 ) -AccentColor $script:Color.INFO
 
 $shChoice = Read-Host "    » Enter 1, 2 or 3"
