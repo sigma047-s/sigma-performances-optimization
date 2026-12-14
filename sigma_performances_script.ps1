@@ -5,15 +5,16 @@
 # -----------------------------------------------------------------------------
 # Order:
 #   1. Windows Defender  -> DISABLE or RESTORE (menu choice)
-#   2. Device Cleanup    (Unknown + Ghost devices)
-#   3. Telemetry Removal
-#   4. PowerCfg Registry
-#   5. CPU Optimization  (AC / DC)
+#   2. Windows Update    -> DISABLE or RESTORE (menu choice)
+#   3. Device Cleanup    (Unknown + Ghost devices)
+#   4. Telemetry Removal
+#   5. PowerCfg Registry
+#   6. CPU Optimization  (AC / DC)
 #
 # Single 'Y' confirmation at start. Reboot prompt at end.
 # =============================================================================
 
-$script:TotalSteps  = 5
+$script:TotalSteps  = 6
 $script:CurrentStep = 0
 $script:ScriptStart = Get-Date
 
@@ -21,7 +22,6 @@ $script:ScriptStart = Get-Date
 # VISUAL ENGINE  —  presentation only, zero logic impact
 # =============================================================================
 
-# ── terminal width detection ─────────────────────────────────────────────────
 $script:ActualTermWidth = 100
 try {
     $w = [Console]::WindowWidth
@@ -33,12 +33,11 @@ try {
         if ($w -ge 20) { $script:ActualTermWidth = [int]$w }
     } catch { }
 }
-# Content width: hard-cap at 110 so the box doesn't stretch on ultra-wide screens
 $script:ContentWidth = [Math]::Min($script:ActualTermWidth - 4, 110)
 if ($script:ContentWidth -lt 30) {
     $script:ContentWidth = [Math]::Max(20, $script:ActualTermWidth - 2)
 }
-$script:TermWidth = $script:ContentWidth   # backward compat
+$script:TermWidth = $script:ContentWidth
 
 $script:UseAnsi = (-not $env:NO_COLOR) -and (-not [Console]::IsOutputRedirected)
 $script:TrueColor = $script:UseAnsi -and (
@@ -47,7 +46,6 @@ $script:TrueColor = $script:UseAnsi -and (
     ($env:TERM_PROGRAM -in @('vscode','iTerm.app','WezTerm','kitty','ghostty'))
 )
 
-# --- SAFE PALETTE: real ConsoleColor enums (can be passed to -ForegroundColor)
 $script:Color = @{
     OK     = [System.ConsoleColor]::Green
     INFO   = [System.ConsoleColor]::Cyan
@@ -61,7 +59,6 @@ $script:Color = @{
     DIM    = [System.ConsoleColor]::DarkGray
 }
 
-# --- RGB lookup for truecolor rendering (internal only, never passed to -ForegroundColor)
 $script:RGB = @{
     Black       = @(0, 0, 0)
     DarkBlue    = @(0, 80, 180)
@@ -88,7 +85,6 @@ function Get-RGBFromColor {
     return @(200, 200, 200)
 }
 
-# --- Gradient builder (ConsoleColor endpoints only) --------------------------
 function Get-GradientString {
     param(
         [string]$Text,
@@ -113,7 +109,6 @@ function Get-GradientString {
     return $sb.ToString()
 }
 
-# --- Unified writer (SAFE: parameter is ConsoleColor, not array) -------------
 function Write-RGB {
     param(
         [string]$Text = "",
@@ -143,7 +138,6 @@ function Write-GradientLine {
     }
 }
 
-# --- Structural primitives (FIXED — every row = ContentWidth) ---------------
 function Write-Rule {
     param([string]$Label = "", [System.ConsoleColor]$Color = [System.ConsoleColor]::Cyan)
     $w = $script:ContentWidth
@@ -169,8 +163,8 @@ function Write-Panel {
         [System.ConsoleColor]$AccentColor = [System.ConsoleColor]::Cyan
     )
 
-    $outerW = $script:ContentWidth          # total visible width of the box
-    $innerW = $outerW - 2                   # chars between ╭ … ╮
+    $outerW = $script:ContentWidth
+    $innerW = $outerW - 2
     $leftMargin = [Math]::Max(2, [Math]::Floor(($script:ActualTermWidth - $outerW) / 2))
     $indent = " " * $leftMargin
 
@@ -213,7 +207,6 @@ function Write-StepBanner {
     Write-Host ""
 }
 
-# --- Semantic result chips (all SAFE — enum in, enum out) --------------------
 function Write-ResultOK {
     param([string]$Msg)
     Write-RGB "    ✓  " $script:Color.OK -NoNewline
@@ -240,7 +233,6 @@ function Write-ResultFail {
     Write-RGB $Msg     $script:Color.FAIL
 }
 
-# --- Cinematic splash (RGB used internally only, never to -ForegroundColor) --
 function Show-Splash {
     $logo = @(
         '███████╗██╗ ██████╗ ███╗   ███╗ █████╗ ',
@@ -335,9 +327,6 @@ function Show-BootSequence {
     Write-Host ""
 }
 
-# -----------------------------------------------------------------------------
-# Progress helpers (logic unchanged)
-# -----------------------------------------------------------------------------
 function Write-OverallProgress {
     param([string]$Status, [int]$SubPercent = 0)
     $overall = [math]::Round((($script:CurrentStep - 1) + ($SubPercent / 100)) / $script:TotalSteps * 100)
@@ -379,10 +368,11 @@ Show-BootSequence
 
 Write-Panel -Title "THIS SCRIPT APPLIES" -Body @(
     "  01   Windows Defender    →  Disable OR Restore"
-    "  02   Device Cleanup      →  Unknown + Ghost devices"
-    "  03   Telemetry Removal   →  Tracking & diagnostic data"
-    "  04   PowerCfg Registry   →  Power policy registry values"
-    "  05   CPU Optimization    →  AC / DC processor settings"
+    "  02   Windows Update      →  Disable OR Restore"
+    "  03   Device Cleanup      →  Unknown + Ghost devices"
+    "  04   Telemetry Removal   →  Tracking & diagnostic data"
+    "  05   PowerCfg Registry   →  Power policy registry values"
+    "  06   CPU Optimization    →  AC / DC processor settings"
 ) -AccentColor $script:Color.WARN
 
 Write-RGB "    ⚠  Make sure you have a System Restore point." $script:Color.FAIL
@@ -522,7 +512,7 @@ function Restore-DefenderProtection {
 
 Reset-AllProgress
 Clear-Host
-Write-StepBanner -Step 1 -Total 5 -Title "Windows Defender"
+Write-StepBanner -Step 1 -Total 6 -Title "Windows Defender"
 
 Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [1]  DISABLE   →  write policy DWORDs = 1, stop Defender services"
@@ -577,11 +567,117 @@ Complete-SubProgress -Activity "Windows Defender"
 Write-OverallProgress -Status "Windows Defender step complete" -SubPercent 100
 
 # =============================================================================
-# STEP 2 — REMOVE UNKNOWN + GHOST DEVICES
+# STEP 2 — WINDOWS UPDATE
 # =============================================================================
 $script:CurrentStep = 2
+Write-OverallProgress -Status "Windows Update" -SubPercent 0
+
+$errorLog = "$env:TEMP\sigma_windows_update_errors.log"
+if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
+
+function Disable-AutomaticWindowsUpdate {
+    $AU = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    $WU = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    $DS = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'
+    $DO = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
+
+    Write-SubProgress -Activity "Windows Update Disable" -Status "Disabling auto scan / download / install..." -PercentComplete 15
+    Set-RegDword -Path $AU -Name 'NoAutoUpdate'                  -Value 1
+    Set-RegDword -Path $AU -Name 'NoAutoRebootWithLoggedOnUsers' -Value 1
+    Set-RegDword -Path $AU -Name 'AUOptions'                     -Value 2
+
+    Write-SubProgress -Activity "Windows Update Disable" -Status "Excluding drivers from quality updates..." -PercentComplete 45
+    Set-RegDword -Path $WU -Name 'ExcludeWUDriversInQualityUpdate' -Value 1
+    Set-RegDword -Path $DS -Name 'SearchOrderConfig'             -Value 0
+
+    Write-SubProgress -Activity "Windows Update Disable" -Status "Limiting Delivery Optimization to HTTP..." -PercentComplete 70
+    Set-RegDword -Path $DO -Name 'DODownloadMode'                -Value 0
+
+    Write-SubProgress -Activity "Windows Update Disable" -Status "Refreshing Group Policy..." -PercentComplete 90
+    gpupdate /target:computer /force 2>> $errorLog | Out-Null
+}
+
+function Restore-AutomaticWindowsUpdate {
+    $AU = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    $WU = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    $DS = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching'
+    $DO = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
+
+    Write-SubProgress -Activity "Windows Update Restore" -Status "Removing Windows Update policy values..." -PercentComplete 20
+    Remove-RegValue -Path $AU -Name 'NoAutoUpdate'
+    Remove-RegValue -Path $AU -Name 'NoAutoRebootWithLoggedOnUsers'
+    Remove-RegValue -Path $AU -Name 'AUOptions'
+    Remove-RegValue -Path $WU -Name 'ExcludeWUDriversInQualityUpdate'
+    Remove-RegValue -Path $DS -Name 'SearchOrderConfig'
+    Remove-RegValue -Path $DO -Name 'DODownloadMode'
+
+    Write-SubProgress -Activity "Windows Update Restore" -Status "Refreshing Group Policy..." -PercentComplete 90
+    gpupdate /target:computer /force 2>> $errorLog | Out-Null
+}
+
+Reset-AllProgress
+Clear-Host
+Write-StepBanner -Step 2 -Total 6 -Title "Windows Update"
+
+Write-Panel -Title "CHOOSE ACTION" -Body @(
+    "  [1]  DISABLE   →  block automatic scans / downloads / installs / restarts"
+    "  [2]  RESTORE   →  remove the policy values added by this script"
+    "  [3]  SKIP      →  leave Windows Update untouched"
+    ""
+    "  Manual updates remain available: Settings → Windows Update → Check for updates"
+) -AccentColor $script:Color.INFO
+
+$wuChoice = Read-Host "    » Enter 1, 2 or 3"
+
+switch ($wuChoice) {
+
+    "1" {
+        Write-Host ""
+        Write-RGB "    ⚠  You must install security updates manually after this." $script:Color.FAIL
+        $verify = Read-Host "    » Type 'YES' to confirm DISABLE"
+        if ($verify -eq "YES") {
+            Disable-AutomaticWindowsUpdate
+            Write-ResultOK "Windows Update — automatic activity DISABLED"
+            Write-ResultInfo "Manual 'Check for updates' still works."
+        } else {
+            Write-ResultSkip "Windows Update disable — no confirmation provided"
+        }
+    }
+
+    "2" {
+        Write-Host ""
+        Write-ResultInfo "Removing Windows Update policy values..."
+        Restore-AutomaticWindowsUpdate
+        Write-ResultOK "Windows Update — RESTORED to default"
+    }
+
+    "3" {
+        Write-ResultSkip "Windows Update — skipped"
+    }
+
+    default {
+        Write-ResultSkip "Invalid choice — Windows Update step skipped"
+    }
+}
+
+if (Test-Path $errorLog) {
+    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
+    if ($errorCount -gt 0) {
+        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
+    } else {
+        Remove-Item $errorLog -Force
+    }
+}
+
+Complete-SubProgress -Activity "Windows Update"
+Write-OverallProgress -Status "Windows Update step complete" -SubPercent 100
+
+# =============================================================================
+# STEP 3 — REMOVE UNKNOWN + GHOST DEVICES
+# =============================================================================
+$script:CurrentStep = 3
 Write-OverallProgress -Status "Device Cleanup" -SubPercent 0
-Write-StepBanner -Step 2 -Total 5 -Title "Device Cleanup"
+Write-StepBanner -Step 3 -Total 6 -Title "Device Cleanup"
 
 $errorLog = "$env:TEMP\sigma_device_cleanup_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -647,11 +743,11 @@ Write-OverallProgress -Status "Device Cleanup complete" -SubPercent 100
 Write-ResultOK "Device Cleanup"
 
 # =============================================================================
-# STEP 3 — TELEMETRY & TRACKING REMOVAL
+# STEP 4 — TELEMETRY & TRACKING REMOVAL
 # =============================================================================
-$script:CurrentStep = 3
+$script:CurrentStep = 4
 Write-OverallProgress -Status "Telemetry & Tracking Removal" -SubPercent 0
-Write-StepBanner -Step 3 -Total 5 -Title "Telemetry & Tracking Removal"
+Write-StepBanner -Step 4 -Total 6 -Title "Telemetry & Tracking Removal"
 
 $errorLog = "$env:TEMP\sigma_privacy_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -721,11 +817,11 @@ Write-OverallProgress -Status "Telemetry Removal complete" -SubPercent 100
 Write-ResultOK "Telemetry & Tracking Removal"
 
 # =============================================================================
-# STEP 4 — POWERCfg REGISTRY ONLY
+# STEP 5 — POWERCfg REGISTRY ONLY
 # =============================================================================
-$script:CurrentStep = 4
+$script:CurrentStep = 5
 Write-OverallProgress -Status "PowerCfg Registry" -SubPercent 0
-Write-StepBanner -Step 4 -Total 5 -Title "PowerCfg Registry"
+Write-StepBanner -Step 5 -Total 6 -Title "PowerCfg Registry"
 
 $errorLog = "$env:TEMP\sigma_powercfg_registry_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -779,11 +875,11 @@ Write-OverallProgress -Status "PowerCfg Registry complete" -SubPercent 100
 Write-ResultOK "PowerCfg Registry"
 
 # =============================================================================
-# STEP 5 — CPU OPTIMIZATION (AC / DC)
+# STEP 6 — CPU OPTIMIZATION (AC / DC)
 # =============================================================================
-$script:CurrentStep = 5
+$script:CurrentStep = 6
 Write-OverallProgress -Status "CPU Optimization" -SubPercent 0
-Write-StepBanner -Step 5 -Total 5 -Title "CPU Optimization (AC / DC)"
+Write-StepBanner -Step 6 -Total 6 -Title "CPU Optimization (AC / DC)"
 
 $errorLog = "$env:TEMP\sigma_optimization_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -846,7 +942,7 @@ Write-OverallProgress -Status "CPU Optimization complete" -SubPercent 100
 Write-ResultOK "CPU Optimization"
 
 # =============================================================================
-# FINAL SUMMARY (FIXED — every row is exactly ContentWidth, centered)
+# FINAL SUMMARY
 # =============================================================================
 Reset-AllProgress
 Start-Sleep -Milliseconds 200
@@ -861,20 +957,17 @@ $elapsed = $script:ScriptEnd - $script:ScriptStart
 $elapsedStr = '{0:hh\:mm\:ss}' -f $elapsed
 if ($elapsed.TotalHours -lt 1) { $elapsedStr = '{0:mm\:ss}' -f $elapsed }
 
-# ── top border ───────────────────────────────────────────────────────────────
 $topBar = "╔" + ("═" * $innerW) + "╗"
 Write-GradientLine -Text $topBar -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── title ────────────────────────────────────────────────────────────────────
 $titleTxt = "SIGMA PERFORMANCES"
 $padT = [Math]::Max(0, [Math]::Floor(($innerW - $titleTxt.Length) / 2))
 Write-Host ($indent + "║" + (" " * $padT)) -NoNewline -ForegroundColor DarkCyan
 Write-RGB $titleTxt $script:Color.TITLE -NoNewline
 Write-Host ((" " * ($innerW - $padT - $titleTxt.Length)) + "║") -ForegroundColor DarkCyan
 
-# ── subtitle ─────────────────────────────────────────────────────────────────
 $subTxt = "All tasks complete"
 $padS = [Math]::Max(0, [Math]::Floor(($innerW - $subTxt.Length) / 2))
 Write-Host ($indent + "║" + (" " * $padS)) -NoNewline -ForegroundColor DarkCyan
@@ -883,12 +976,10 @@ Write-Host ((" " * ($innerW - $padS - $subTxt.Length)) + "║") -ForegroundColor
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── divider ──────────────────────────────────────────────────────────────────
 $sep = "╠" + ("═" * $innerW) + "╣"
 Write-GradientLine -Text $sep -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── result rows ──────────────────────────────────────────────────────────────
 function Write-SummaryRow {
     param([string]$Number, [string]$Name, [string]$Status, [int]$Width)
     $dotsLen = $Width - 19 - $Name.Length
@@ -907,19 +998,18 @@ function Write-SummaryRow {
 }
 
 Write-SummaryRow -Number "01" -Name "Windows Defender"     -Status "OK" -Width $innerW
-Write-SummaryRow -Number "02" -Name "Device Cleanup"       -Status "OK" -Width $innerW
-Write-SummaryRow -Number "03" -Name "Telemetry & Tracking" -Status "OK" -Width $innerW
-Write-SummaryRow -Number "04" -Name "PowerCfg Registry"    -Status "OK" -Width $innerW
-Write-SummaryRow -Number "05" -Name "CPU Optimization"     -Status "OK" -Width $innerW
+Write-SummaryRow -Number "02" -Name "Windows Update"       -Status "OK" -Width $innerW
+Write-SummaryRow -Number "03" -Name "Device Cleanup"       -Status "OK" -Width $innerW
+Write-SummaryRow -Number "04" -Name "Telemetry & Tracking" -Status "OK" -Width $innerW
+Write-SummaryRow -Number "05" -Name "PowerCfg Registry"    -Status "OK" -Width $innerW
+Write-SummaryRow -Number "06" -Name "CPU Optimization"     -Status "OK" -Width $innerW
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── divider ──────────────────────────────────────────────────────────────────
 $sep2 = "╠" + ("═" * $innerW) + "╣"
 Write-GradientLine -Text $sep2 -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── elapsed ──────────────────────────────────────────────────────────────────
 $rowLabel1 = "Elapsed"
 $rowValue1 = $elapsedStr
 Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
@@ -929,7 +1019,6 @@ $padR1 = $innerW - 23 - $rowValue1.Length
 if ($padR1 -lt 0) { $padR1 = 0 }
 Write-Host ((" " * $padR1) + " ║") -ForegroundColor DarkCyan
 
-# ── reboot ───────────────────────────────────────────────────────────────────
 $rowLabel2 = "Reboot"
 $rowValue2 = "REQUIRED"
 Write-Host ($indent + "║  ") -NoNewline -ForegroundColor DarkCyan
@@ -941,7 +1030,6 @@ Write-Host ((" " * $padR2) + " ║") -ForegroundColor DarkCyan
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
-# ── bottom border ────────────────────────────────────────────────────────────
 $botBar = "╚" + ("═" * $innerW) + "╝"
 Write-GradientLine -Text $botBar -StartColor $script:Color.OK -EndColor $script:Color.INFO -Indent $indent
 Write-Host ""
