@@ -4,18 +4,20 @@
 # SIGMA PERFORMANCES - ALL-IN-ONE OPTIMIZATION SUITE
 # -----------------------------------------------------------------------------
 # Order:
-#   1. Windows Defender  -> DISABLE or RESTORE (menu choice)
-#   2. Windows Update    -> DISABLE or RESTORE (menu choice)
-#   3. Search History    -> DISABLE or RESTORE (menu choice)
-#   4. Device Cleanup    (Unknown + Ghost devices)
-#   5. Telemetry Removal
-#   6. PowerCfg Registry
-#   7. CPU Optimization  (AC / DC)
+#   1. Windows Defender         -> DISABLE or RESTORE (menu choice)
+#   2. Windows Update           -> DISABLE or RESTORE (menu choice)
+#   3. Search History           -> DISABLE or RESTORE (menu choice)
+#   4. Windows Search Indexer   -> DISABLE or RESTORE (menu choice)
+#   5. SysMain / Superfetch     -> DISABLE or RESTORE (menu choice)
+#   6. Device Cleanup           (Unknown + Ghost devices)
+#   7. Telemetry Removal
+#   8. PowerCfg Registry
+#   9. CPU Optimization         (AC / DC)
 #
 # Single 'Y' confirmation at start. Reboot prompt at end.
 # =============================================================================
 
-$script:TotalSteps  = 7
+$script:TotalSteps  = 9
 $script:CurrentStep = 0
 $script:ScriptStart = Get-Date
 
@@ -368,13 +370,15 @@ Show-Environment
 Show-BootSequence
 
 Write-Panel -Title "THIS SCRIPT APPLIES" -Body @(
-    "  01   Windows Defender    →  Disable OR Restore"
-    "  02   Windows Update      →  Disable OR Restore"
-    "  03   Search History      →  Disable OR Restore"
-    "  04   Device Cleanup      →  Unknown + Ghost devices"
-    "  05   Telemetry Removal   →  Tracking & diagnostic data"
-    "  06   PowerCfg Registry   →  Power policy registry values"
-    "  07   CPU Optimization    →  AC / DC processor settings"
+    "  01   Windows Defender         →  Disable OR Restore"
+    "  02   Windows Update           →  Disable OR Restore"
+    "  03   Search History           →  Disable OR Restore"
+    "  04   Windows Search Indexer   →  Disable OR Restore"
+    "  05   SysMain / Superfetch     →  Disable OR Restore"
+    "  06   Device Cleanup           →  Unknown + Ghost devices"
+    "  07   Telemetry Removal        →  Tracking & diagnostic data"
+    "  08   PowerCfg Registry        →  Power policy registry values"
+    "  09   CPU Optimization         →  AC / DC processor settings"
 ) -AccentColor $script:Color.WARN
 
 Write-RGB "    ⚠  Make sure you have a System Restore point." $script:Color.FAIL
@@ -514,7 +518,7 @@ function Restore-DefenderProtection {
 
 Reset-AllProgress
 Clear-Host
-Write-StepBanner -Step 1 -Total 7 -Title "Windows Defender"
+Write-StepBanner -Step 1 -Total 9 -Title "Windows Defender"
 
 Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [1]  DISABLE   →  write policy DWORDs = 1, stop Defender services"
@@ -619,7 +623,7 @@ function Restore-AutomaticWindowsUpdate {
 
 Reset-AllProgress
 Clear-Host
-Write-StepBanner -Step 2 -Total 7 -Title "Windows Update"
+Write-StepBanner -Step 2 -Total 9 -Title "Windows Update"
 
 Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [1]  DISABLE   →  block automatic scans / downloads / installs / restarts"
@@ -688,7 +692,6 @@ function Disable-SearchHistory {
     $searchSettings = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings'
 
     Write-SubProgress -Activity "Search History Disable" -Status "Setting DisableSearchHistory policy..." -PercentComplete 8
-    # Documented value: HKCU\SOFTWARE\Policies\Microsoft\Windows\Explorer\DisableSearchHistory = 1
     Set-RegDword -Path $searchPolicy -Name 'DisableSearchHistory' -Value 1
 
     Write-SubProgress -Activity "Search History Disable" -Status "Disabling search history in Settings..." -PercentComplete 15
@@ -793,7 +796,7 @@ function Restore-SearchHistory {
 
 Reset-AllProgress
 Clear-Host
-Write-StepBanner -Step 3 -Total 7 -Title "Search History"
+Write-StepBanner -Step 3 -Total 9 -Title "Search History"
 
 Write-Panel -Title "CHOOSE ACTION" -Body @(
     "  [1]  DISABLE   →  stop storing search history + clear existing entries"
@@ -849,11 +852,243 @@ Complete-SubProgress -Activity "Search History"
 Write-OverallProgress -Status "Search History step complete" -SubPercent 100
 
 # =============================================================================
-# STEP 4 — REMOVE UNKNOWN + GHOST DEVICES
+# STEP 4 — WINDOWS SEARCH INDEXER
 # =============================================================================
 $script:CurrentStep = 4
+Write-OverallProgress -Status "Windows Search Indexer" -SubPercent 0
+
+$errorLog = "$env:TEMP\sigma_search_indexer_errors.log"
+if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
+
+function Disable-SearchIndexer {
+    Write-SubProgress -Activity "Search Indexer Disable" -Status "Stopping Windows Search service..." -PercentComplete 15
+    try {
+        Stop-Service -Name 'WSearch' -Force -ErrorAction SilentlyContinue 2>> $errorLog
+        Start-Sleep -Milliseconds 800
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "WSearch stop : $($_.Exception.Message)"
+    }
+
+    Write-SubProgress -Activity "Search Indexer Disable" -Status "Setting WSearch startup to Disabled..." -PercentComplete 40
+    try {
+        Set-Service -Name 'WSearch' -StartupType Disabled -ErrorAction Stop 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "WSearch disable : $($_.Exception.Message)"
+    }
+
+    Write-SubProgress -Activity "Search Indexer Disable" -Status "Writing registry Start = 4..." -PercentComplete 70
+    Set-RegDword -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WSearch' -Name 'Start' -Value 4
+
+    Write-SubProgress -Activity "Search Indexer Disable" -Status "Disabling web search policies..." -PercentComplete 90
+    Set-RegDword -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search' -Name 'AllowCortana'      -Value 0
+    Set-RegDword -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search' -Name 'DisableWebSearch' -Value 1
+}
+
+function Restore-SearchIndexer {
+    Write-SubProgress -Activity "Search Indexer Restore" -Status "Removing search policies..." -PercentComplete 20
+    Remove-RegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search' -Name 'AllowCortana'
+    Remove-RegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search' -Name 'DisableWebSearch'
+
+    Write-SubProgress -Activity "Search Indexer Restore" -Status "Restoring WSearch Start = 2..." -PercentComplete 50
+    Set-RegDword -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WSearch' -Name 'Start' -Value 2
+
+    Write-SubProgress -Activity "Search Indexer Restore" -Status "Setting WSearch startup to Automatic..." -PercentComplete 75
+    try {
+        Set-Service -Name 'WSearch' -StartupType Automatic -ErrorAction Stop 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "WSearch enable : $($_.Exception.Message)"
+    }
+
+    Write-SubProgress -Activity "Search Indexer Restore" -Status "Starting Windows Search service..." -PercentComplete 92
+    try {
+        Start-Service -Name 'WSearch' -ErrorAction SilentlyContinue 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "WSearch start : $($_.Exception.Message)"
+    }
+}
+
+Reset-AllProgress
+Clear-Host
+Write-StepBanner -Step 4 -Total 9 -Title "Windows Search Indexer"
+
+Write-Panel -Title "CHOOSE ACTION" -Body @(
+    "  [1]  DISABLE   →  stop WSearch service, set startup Disabled, registry Start = 4"
+    "  [2]  RESTORE   →  restore WSearch service to Automatic and start it"
+    "  [3]  SKIP      →  leave Windows Search Indexer untouched"
+    ""
+    "  Tip: use RESTORE only after you previously ran DISABLE."
+) -AccentColor $script:Color.INFO
+
+$siChoice = Read-Host "    » Enter 1, 2 or 3"
+
+switch ($siChoice) {
+
+    "1" {
+        Write-Host ""
+        Write-RGB "    ⚠  Disabling Windows Search stops indexing (search will be slower)." $script:Color.FAIL
+        $verify = Read-Host "    » Type 'YES' to confirm DISABLE"
+        if ($verify -eq "YES") {
+            Disable-SearchIndexer
+            Write-ResultOK "Windows Search Indexer — DISABLED"
+        } else {
+            Write-ResultSkip "Search Indexer disable — no confirmation provided"
+        }
+    }
+
+    "2" {
+        Write-Host ""
+        Write-ResultInfo "Restoring Windows Search Indexer..."
+        Restore-SearchIndexer
+        Write-ResultOK "Windows Search Indexer — RESTORED"
+    }
+
+    "3" {
+        Write-ResultSkip "Windows Search Indexer — skipped"
+    }
+
+    default {
+        Write-ResultSkip "Invalid choice — Search Indexer step skipped"
+    }
+}
+
+if (Test-Path $errorLog) {
+    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
+    if ($errorCount -gt 0) {
+        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
+    } else {
+        Remove-Item $errorLog -Force
+    }
+}
+
+Complete-SubProgress -Activity "Windows Search Indexer"
+Write-OverallProgress -Status "Windows Search Indexer complete" -SubPercent 100
+
+# =============================================================================
+# STEP 5 — SYSMAIN / SUPERFETCH
+# =============================================================================
+$script:CurrentStep = 5
+Write-OverallProgress -Status "SysMain / Superfetch" -SubPercent 0
+
+$errorLog = "$env:TEMP\sigma_sysmain_errors.log"
+if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
+
+function Disable-SysMain {
+    Write-SubProgress -Activity "SysMain Disable" -Status "Disabling prefetcher registry values..." -PercentComplete 15
+    Set-RegDword -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name 'EnablePrefetcher' -Value 0
+    Set-RegDword -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name 'EnableSuperfetch' -Value 0
+
+    Write-SubProgress -Activity "SysMain Disable" -Status "Stopping SysMain service..." -PercentComplete 45
+    try {
+        Stop-Service -Name 'SysMain' -Force -ErrorAction SilentlyContinue 2>> $errorLog
+        Start-Sleep -Milliseconds 800
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "SysMain stop : $($_.Exception.Message)"
+    }
+
+    Write-SubProgress -Activity "SysMain Disable" -Status "Setting SysMain startup to Disabled..." -PercentComplete 70
+    try {
+        Set-Service -Name 'SysMain' -StartupType Disabled -ErrorAction Stop 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "SysMain disable : $($_.Exception.Message)"
+    }
+
+    Write-SubProgress -Activity "SysMain Disable" -Status "Writing registry Start = 4..." -PercentComplete 92
+    Set-RegDword -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\SysMain' -Name 'Start' -Value 4
+}
+
+function Restore-SysMain {
+    Write-SubProgress -Activity "SysMain Restore" -Status "Restoring prefetcher registry values..." -PercentComplete 20
+    Remove-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name 'EnablePrefetcher'
+    Remove-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name 'EnableSuperfetch'
+
+    Write-SubProgress -Activity "SysMain Restore" -Status "Restoring SysMain Start = 2..." -PercentComplete 50
+    Set-RegDword -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\SysMain' -Name 'Start' -Value 2
+
+    Write-SubProgress -Activity "SysMain Restore" -Status "Setting SysMain startup to Automatic..." -PercentComplete 75
+    try {
+        Set-Service -Name 'SysMain' -StartupType Automatic -ErrorAction Stop 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "SysMain enable : $($_.Exception.Message)"
+    }
+
+    Write-SubProgress -Activity "SysMain Restore" -Status "Starting SysMain service..." -PercentComplete 92
+    try {
+        Start-Service -Name 'SysMain' -ErrorAction SilentlyContinue 2>> $errorLog
+    }
+    catch {
+        Add-Content -Path $errorLog -Value "SysMain start : $($_.Exception.Message)"
+    }
+}
+
+Reset-AllProgress
+Clear-Host
+Write-StepBanner -Step 5 -Total 9 -Title "SysMain / Superfetch"
+
+Write-Panel -Title "CHOOSE ACTION" -Body @(
+    "  [1]  DISABLE   →  stop SysMain service, set startup Disabled, registry Start = 4"
+    "  [2]  RESTORE   →  restore SysMain service to Automatic and start it"
+    "  [3]  SKIP      →  leave SysMain / Superfetch untouched"
+    ""
+    "  Tip: SysMain is mainly useful on HDDs; its benefit on SSDs is minimal."
+) -AccentColor $script:Color.INFO
+
+$smChoice = Read-Host "    » Enter 1, 2 or 3"
+
+switch ($smChoice) {
+
+    "1" {
+        Write-Host ""
+        Write-RGB "    ⚠  Disabling SysMain stops app pre-loading into RAM." $script:Color.FAIL
+        $verify = Read-Host "    » Type 'YES' to confirm DISABLE"
+        if ($verify -eq "YES") {
+            Disable-SysMain
+            Write-ResultOK "SysMain / Superfetch — DISABLED"
+        } else {
+            Write-ResultSkip "SysMain disable — no confirmation provided"
+        }
+    }
+
+    "2" {
+        Write-Host ""
+        Write-ResultInfo "Restoring SysMain / Superfetch..."
+        Restore-SysMain
+        Write-ResultOK "SysMain / Superfetch — RESTORED"
+    }
+
+    "3" {
+        Write-ResultSkip "SysMain / Superfetch — skipped"
+    }
+
+    default {
+        Write-ResultSkip "Invalid choice — SysMain step skipped"
+    }
+}
+
+if (Test-Path $errorLog) {
+    $errorCount = (Get-Content $errorLog | Measure-Object -Line).Lines
+    if ($errorCount -gt 0) {
+        Write-ResultWarn "$errorCount error(s) logged — see $errorLog"
+    } else {
+        Remove-Item $errorLog -Force
+    }
+}
+
+Complete-SubProgress -Activity "SysMain / Superfetch"
+Write-OverallProgress -Status "SysMain / Superfetch complete" -SubPercent 100
+
+# =============================================================================
+# STEP 6 — REMOVE UNKNOWN + GHOST DEVICES
+# =============================================================================
+$script:CurrentStep = 6
 Write-OverallProgress -Status "Device Cleanup" -SubPercent 0
-Write-StepBanner -Step 4 -Total 7 -Title "Device Cleanup"
+Write-StepBanner -Step 6 -Total 9 -Title "Device Cleanup"
 
 $errorLog = "$env:TEMP\sigma_device_cleanup_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -919,11 +1154,11 @@ Write-OverallProgress -Status "Device Cleanup complete" -SubPercent 100
 Write-ResultOK "Device Cleanup"
 
 # =============================================================================
-# STEP 5 — TELEMETRY & TRACKING REMOVAL
+# STEP 7 — TELEMETRY & TRACKING REMOVAL
 # =============================================================================
-$script:CurrentStep = 5
+$script:CurrentStep = 7
 Write-OverallProgress -Status "Telemetry & Tracking Removal" -SubPercent 0
-Write-StepBanner -Step 5 -Total 7 -Title "Telemetry & Tracking Removal"
+Write-StepBanner -Step 7 -Total 9 -Title "Telemetry & Tracking Removal"
 
 $errorLog = "$env:TEMP\sigma_privacy_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -993,11 +1228,11 @@ Write-OverallProgress -Status "Telemetry Removal complete" -SubPercent 100
 Write-ResultOK "Telemetry & Tracking Removal"
 
 # =============================================================================
-# STEP 6 — POWERCfg REGISTRY ONLY
+# STEP 8 — POWERCfg REGISTRY ONLY
 # =============================================================================
-$script:CurrentStep = 6
+$script:CurrentStep = 8
 Write-OverallProgress -Status "PowerCfg Registry" -SubPercent 0
-Write-StepBanner -Step 6 -Total 7 -Title "PowerCfg Registry"
+Write-StepBanner -Step 8 -Total 9 -Title "PowerCfg Registry"
 
 $errorLog = "$env:TEMP\sigma_powercfg_registry_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -1019,7 +1254,7 @@ $globalPath = 'HKCU:\Control Panel\PowerCfg\GlobalPowerPolicy'
 $policiesHex = @'
 01,00,00,00,02,00,00,00,01,00,00,00,00,00,00,00,02,00,00,00,00,
 00,00,00,00,00,00,00,00,00,00,00,2c,01,00,00,32,32,03,03,04,00,00,00,04,00,
-00,00,00,00,00,00,00,00,00,84,03,00,00,2c,01,00,00,00,00,00,00,84,03,00,
+00,00,00,00,00,00,00,00,84,03,00,00,2c,01,00,00,00,00,00,00,84,03,00,
 00,00,01,64,64,64,64,00,00
 '@
 
@@ -1051,11 +1286,11 @@ Write-OverallProgress -Status "PowerCfg Registry complete" -SubPercent 100
 Write-ResultOK "PowerCfg Registry"
 
 # =============================================================================
-# STEP 7 — CPU OPTIMIZATION (AC / DC)
+# STEP 9 — CPU OPTIMIZATION (AC / DC)
 # =============================================================================
-$script:CurrentStep = 7
+$script:CurrentStep = 9
 Write-OverallProgress -Status "CPU Optimization" -SubPercent 0
-Write-StepBanner -Step 7 -Total 7 -Title "CPU Optimization (AC / DC)"
+Write-StepBanner -Step 9 -Total 9 -Title "CPU Optimization (AC / DC)"
 
 $errorLog = "$env:TEMP\sigma_optimization_errors.log"
 if (Test-Path $errorLog) { Remove-Item $errorLog -Force }
@@ -1173,13 +1408,15 @@ function Write-SummaryRow {
     Write-Host " ║" -ForegroundColor DarkCyan
 }
 
-Write-SummaryRow -Number "01" -Name "Windows Defender"     -Status "OK" -Width $innerW
-Write-SummaryRow -Number "02" -Name "Windows Update"       -Status "OK" -Width $innerW
-Write-SummaryRow -Number "03" -Name "Search History"       -Status "OK" -Width $innerW
-Write-SummaryRow -Number "04" -Name "Device Cleanup"       -Status "OK" -Width $innerW
-Write-SummaryRow -Number "05" -Name "Telemetry & Tracking" -Status "OK" -Width $innerW
-Write-SummaryRow -Number "06" -Name "PowerCfg Registry"    -Status "OK" -Width $innerW
-Write-SummaryRow -Number "07" -Name "CPU Optimization"     -Status "OK" -Width $innerW
+Write-SummaryRow -Number "01" -Name "Windows Defender"         -Status "OK" -Width $innerW
+Write-SummaryRow -Number "02" -Name "Windows Update"           -Status "OK" -Width $innerW
+Write-SummaryRow -Number "03" -Name "Search History"           -Status "OK" -Width $innerW
+Write-SummaryRow -Number "04" -Name "Windows Search Indexer"   -Status "OK" -Width $innerW
+Write-SummaryRow -Number "05" -Name "SysMain / Superfetch"     -Status "OK" -Width $innerW
+Write-SummaryRow -Number "06" -Name "Device Cleanup"           -Status "OK" -Width $innerW
+Write-SummaryRow -Number "07" -Name "Telemetry & Tracking"     -Status "OK" -Width $innerW
+Write-SummaryRow -Number "08" -Name "PowerCfg Registry"        -Status "OK" -Width $innerW
+Write-SummaryRow -Number "09" -Name "CPU Optimization"         -Status "OK" -Width $innerW
 
 Write-Host ($indent + "║" + (" " * $innerW) + "║") -ForegroundColor DarkCyan
 
